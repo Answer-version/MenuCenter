@@ -25,6 +25,8 @@
 - **自动收纳与按需外显**：启动后自动收起左侧多余菜单栏图标；支持右键卡片一键「固定到外面菜单栏 / 收进面板隐藏 / 忽略此图标」。
 - **顺滑交互体验**：
   - 全局快捷键 **`⌥ + M`** 随时呼出面板，**`Esc`** 立即关闭，带柔和淡入淡出与悬停微缩放动画；
+  - **即打即搜 + 常用置顶**：呼出后直接打字过滤图标、回车触发；右键可将高频图标「置顶到第一排」；
+  - **悬停呼出 + 多屏自适应**：支持鼠标悬停 `⊞` 自动展开、外接显示器插拔自动刷新、中英文跟随系统自动切换；
   - 支持左键 / 右键触发原菜单栏应用功能，操作完成后智能自动收起；
   - 内置 **开机自动启动** 开关、深浅色模式切换自动刷新缓存、新启动 App 自动补抓图标。
 - **极简零依赖**：单文件源码（`MenuCenter.m`），无需 Xcode 项目，系统自带 `clang` 1 秒编译打包。
@@ -33,10 +35,15 @@
 
 ## 安装方式
 
-### 方式一：直接下载预编译版本（推荐）
-前往 [GitHub Releases](https://github.com/Answer-version/MenuCenter/releases) 下载最新的 `MenuCenter-macOS-arm64.zip`，解压后将 `MenuCenter.app` 拖入 `/Applications` 即可。
+### 方式一：直接下载预编译通用包（Apple Silicon + Intel）
+前往 [GitHub Releases](https://github.com/Answer-version/MenuCenter/releases) 下载最新的 `MenuCenter-macOS-universal.zip`，解压后将 `MenuCenter.app` 拖入 `/Applications` 即可。
 
-### 方式二：本地一键源码编译安装
+### 方式二：Homebrew Cask 安装
+```bash
+brew install --cask https://raw.githubusercontent.com/Answer-version/MenuCenter/main/Casks/menucenter.rb
+```
+
+### 方式三：本地一键源码编译安装
 ```bash
 git clone https://github.com/Answer-version/MenuCenter.git
 cd MenuCenter

@@ -7,6 +7,22 @@
 #import <ServiceManagement/ServiceManagement.h>
 
 static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
+static NSString * const kPinnedItemsKey  = @"com.menucenter.pinnedKeys";
+static NSString * const kHoverOpenKey    = @"com.menucenter.hoverToOpen";
+
+static BOOL IsChineseLocale(void) {
+    static BOOL isZh = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *lang = [NSLocale preferredLanguages].firstObject ?: @"en";
+        isZh = [lang hasPrefix:@"zh"];
+    });
+    return isZh;
+}
+
+static NSString *L(NSString *zh, NSString *en) {
+    return IsChineseLocale() ? zh : en;
+}
 
 // MARK: - Model
 @interface MenuBarItemModel : NSObject
@@ -17,13 +33,14 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 @property (nonatomic, copy) NSString *stableKey;
 @property (nonatomic, assign) CGRect frame;
 @property (nonatomic, assign) BOOL isOffscreen;
+@property (nonatomic, assign) BOOL isPinned;
 @property (nonatomic, strong, nullable) NSImage *iconImage;
 @end
 
 @implementation MenuBarItemModel
 @end
 
-// MARK: - Glass Pill Button (Hover Scale + Press Feedback + Right Click)
+// MARK: - Glass Pill Button
 @interface GlassPillButton : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
 @property (nonatomic, copy, nullable) void (^onRightClick)(NSEvent *event);
@@ -106,7 +123,6 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
         self.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:borderAlpha].CGColor;
         self.layer.borderWidth = 0.85;
 
-        // Center-anchored scale transform
         CGFloat w = self.bounds.size.width;
         CGFloat h = self.bounds.size.height;
         CATransform3D t = CATransform3DIdentity;
@@ -136,6 +152,25 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 - (BOOL)isFlipped { return YES; }
 @end
 
+// MARK: - Hover-Aware Trigger View
+@interface HoverTrackerView : NSView
+@property (nonatomic, copy, nullable) void (^onHoverEnter)(void);
+@end
+@implementation HoverTrackerView
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *a in self.trackingAreas) [self removeTrackingArea:a];
+    NSTrackingArea *area = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                        options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
+                                                          owner:self
+                                                       userInfo:nil];
+    [self addTrackingArea:area];
+}
+- (void)mouseEntered:(NSEvent *)event {
+    if (self.onHoverEnter) self.onHoverEnter();
+}
+@end
+
 // MARK: - Floating Non-Activating Panel with Esc Support
 @interface FloatingControlPanel : NSPanel
 @property (nonatomic, copy, nullable) void (^onEscape)(void);
@@ -147,7 +182,7 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
     if (self.onEscape) self.onEscape();
 }
 - (void)keyDown:(NSEvent *)event {
-    if (event.keyCode == 53 && self.onEscape) { // Esc
+    if (event.keyCode == 53 && self.onEscape) {
         self.onEscape();
         return;
     }
@@ -156,7 +191,7 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 @end
 
 // MARK: - AppDelegate
-@interface AppDelegate : NSObject <NSApplicationDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @property (nonatomic, strong) NSStatusItem *triggerItem;
 @property (nonatomic, strong) NSStatusItem *spacerItem;
 @property (nonatomic, strong) FloatingControlPanel *panel;
@@ -164,9 +199,13 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 @property (nonatomic, strong, nullable) id rehideClickMonitor;
 @property (nonatomic, assign) BOOL isHidingEnabled;
 @property (nonatomic, assign) BOOL showHiddenOnly;
+@property (nonatomic, assign) BOOL hoverToOpen;
+@property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, strong) NSArray<MenuBarItemModel *> *items;
+@property (nonatomic, strong) NSArray<MenuBarItemModel *> *filteredItems;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSImage *> *iconCache;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ignoredKeys;
+@property (nonatomic, strong) NSMutableSet<NSString *> *pinnedKeys;
 @property (nonatomic, strong, nullable) dispatch_block_t autoRehideFallback;
 @property (nonatomic, assign) EventHotKeyRef hotKeyRef;
 - (void)togglePanel;
@@ -180,19 +219,32 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     return noErr;
 }
 
+static NSImage *RoundedMaskImage(CGFloat radius) {
+    CGFloat edge = radius * 2.0 + 2.0;
+    NSImage *mask = [NSImage imageWithSize:NSMakeSize(edge, edge) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSColor blackColor] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:dstRect xRadius:radius yRadius:radius] fill];
+        return YES;
+    }];
+    mask.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
+    mask.resizingMode = NSImageResizingModeStretch;
+    return mask;
+}
+
 @implementation AppDelegate
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     self.isHidingEnabled = YES;
     self.showHiddenOnly = NO;
+    self.searchQuery = @"";
     self.iconCache = [NSMutableDictionary dictionary];
 
-    NSArray *savedIgnored = [[NSUserDefaults standardUserDefaults] arrayForKey:kIgnoredItemsKey] ?: @[];
-    self.ignoredKeys = [NSMutableSet setWithArray:savedIgnored];
-
-    // Only set initial preferred positions on first launch so user's custom '/' position is preserved
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    self.ignoredKeys = [NSMutableSet setWithArray:([defaults arrayForKey:kIgnoredItemsKey] ?: @[])];
+    self.pinnedKeys  = [NSMutableSet setWithArray:([defaults arrayForKey:kPinnedItemsKey] ?: @[])];
+    self.hoverToOpen = [defaults boolForKey:kHoverOpenKey];
+
     if (![defaults objectForKey:@"NSStatusItem Preferred Position com.menucenter.trigger"]) {
         [defaults setDouble:1.0 forKey:@"NSStatusItem Preferred Position com.menucenter.trigger"];
     }
@@ -205,19 +257,39 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     [self setupSpacerItem];
     [self registerGlobalHotKey];
 
-    // Auto-refresh icon cache when Light/Dark mode changes
+    // Theme change listener
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self
                                                         selector:@selector(themeDidChange:)
                                                             name:@"AppleInterfaceThemeChangedNotification"
                                                           object:nil];
 
-    // Auto-detect newly launched apps and capture their menu bar icons
+    // New app launch listener
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
                                                            selector:@selector(appDidLaunch:)
                                                                name:NSWorkspaceDidLaunchApplicationNotification
                                                              object:nil];
 
+    // External display hot-plug listener
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(screenParametersDidChange:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
+
     [self captureAllIconsWhileVisibleAndOpenPanel:YES];
+}
+
+- (void)themeDidChange:(NSNotification *)note {
+    [self.iconCache removeAllObjects];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self captureAllIconsWhileVisibleAndOpenPanel:NO];
+    });
+}
+
+- (void)screenParametersDidChange:(NSNotification *)note {
+    [self.iconCache removeAllObjects];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self captureAllIconsWhileVisibleAndOpenPanel:NO];
+    });
 }
 
 - (void)appDidLaunch:(NSNotification *)note {
@@ -225,20 +297,11 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         [self refreshItems];
         NSMutableArray<MenuBarItemModel *> *missing = [NSMutableArray array];
         for (MenuBarItemModel *m in self.items) {
-            if (!self.iconCache[@(m.windowID)]) {
-                [missing addObject:m];
-            }
+            if (!self.iconCache[@(m.windowID)]) [missing addObject:m];
         }
         if (missing.count > 0) {
             [self captureIconsWithScreenCaptureKitForItems:missing completion:nil];
         }
-    });
-}
-
-- (void)themeDidChange:(NSNotification *)note {
-    [self.iconCache removeAllObjects];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self captureAllIconsWhileVisibleAndOpenPanel:NO];
     });
 }
 
@@ -251,7 +314,6 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     EventHotKeyID hotKeyID;
     hotKeyID.signature = 'MCTR';
     hotKeyID.id = 1;
-    // Option + M (kVK_ANSI_M = 46)
     RegisterEventHotKey(kVK_ANSI_M, optionKey, hotKeyID, GetApplicationEventTarget(), 0, &_hotKeyRef);
 }
 
@@ -271,6 +333,16 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         btn.target = self;
         btn.action = @selector(togglePanel);
         btn.toolTip = @"MenuCenter (⌥M)";
+
+        HoverTrackerView *tracker = [[HoverTrackerView alloc] initWithFrame:btn.bounds];
+        tracker.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
+        __weak typeof(self) weakSelf = self;
+        tracker.onHoverEnter = ^{
+            if (weakSelf.hoverToOpen && (!weakSelf.panel || !weakSelf.panel.isVisible)) {
+                [weakSelf openPanel];
+            }
+        };
+        [btn addSubview:tracker];
     }
 }
 
@@ -283,7 +355,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         img.template = YES;
         btn.image = img;
         btn.alphaValue = 0.45;
-        btn.toolTip = @"按住 Command 将图标拖到此分隔符左侧即可收纳";
+        btn.toolTip = L(@"按住 Command 将图标拖到此分隔符左侧即可收纳", @"Hold Command and drag icons left of this divider to hide");
     }
     [self updateSpacerLength];
 }
@@ -295,16 +367,12 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
 
 - (void)captureAllIconsWhileVisibleAndOpenPanel:(BOOL)shouldOpen {
     BOOL restoreHiding = self.isHidingEnabled;
-    if (restoreHiding) {
-        self.spacerItem.length = 18.0;
-    }
+    if (restoreHiding) self.spacerItem.length = 18.0;
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self refreshItems];
         [self captureIconsWithScreenCaptureKitForItems:self.items completion:^{
-            if (restoreHiding) {
-                self.spacerItem.length = 10000.0;
-            }
+            if (restoreHiding) self.spacerItem.length = 10000.0;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (shouldOpen || (self.panel && self.panel.isVisible)) {
                     [self openPanel];
@@ -314,24 +382,20 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     });
 }
 
-- (void)captureIconsWithScreenCaptureKitForItems:(NSArray<MenuBarItemModel *> *)models completion:(void (^)(void))completion {
+- (void)captureIconsWithScreenCaptureKitForItems:(NSArray<MenuBarItemModel *> *)models completion:(void (^ _Nullable)(void))completion {
     if (!CGPreflightScreenCaptureAccess() || models.count == 0) {
         if (completion) completion();
         return;
     }
 
     NSMutableDictionary<NSNumber *, MenuBarItemModel *> *modelMap = [NSMutableDictionary dictionary];
-    for (MenuBarItemModel *m in models) {
-        modelMap[@(m.windowID)] = m;
-    }
+    for (MenuBarItemModel *m in models) modelMap[@(m.windowID)] = m;
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES
                                                onScreenWindowsOnly:NO
                                                  completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
         if (error || !content) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion();
-            });
+            dispatch_async(dispatch_get_main_queue(), ^{ if (completion) completion(); });
             return;
         }
 
@@ -370,10 +434,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
 }
 
 - (NSScreen *)activeMenuBarScreen {
-    if (self.triggerItem.button.window.screen) {
-        return self.triggerItem.button.window.screen;
-    }
-    return [NSScreen mainScreen];
+    return self.triggerItem.button.window.screen ?: [NSScreen mainScreen];
 }
 
 - (NSArray<MenuBarItemModel *> *)scanMenuBarWindows {
@@ -402,12 +463,10 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
 
         CGRect bounds = CGRectZero;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) continue;
-
         if (bounds.origin.y > 5.0 || bounds.size.width < 12.0 || bounds.size.height < 18.0 || bounds.size.height > 48.0) continue;
 
         NSString *ownerName = info[(id)kCGWindowOwnerName] ?: @"App";
         if ([ownerName isEqualToString:@"Window Server"]) continue;
-        // Skip only the far-right macOS system clock strip
         if (bounds.origin.x > screenMaxX - 175.0 && bounds.size.width > 130.0) continue;
 
         NSString *key = [NSString stringWithFormat:@"%u", widNum.unsignedIntValue];
@@ -417,7 +476,6 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         NSString *title = info[(id)kCGWindowName] ?: @"";
         NSString *display = (title.length > 0 && ![title hasPrefix:@"Item-"]) ? title : ownerName;
         NSString *stableKey = [NSString stringWithFormat:@"%@-%d-%d", ownerName, (int)bounds.size.width, widNum.unsignedIntValue];
-
         if ([self.ignoredKeys containsObject:stableKey]) continue;
 
         MenuBarItemModel *model = [[MenuBarItemModel alloc] init];
@@ -428,6 +486,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         model.stableKey = stableKey;
         model.frame = bounds;
         model.isOffscreen = (CGRectGetMaxX(bounds) <= screenMinX || bounds.origin.x < screenMinX || bounds.origin.x > screenMaxX);
+        model.isPinned = [self.pinnedKeys containsObject:stableKey];
 
         NSImage *cached = self.iconCache[@(model.windowID)];
         if (cached) {
@@ -436,14 +495,13 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:model.ownerPID];
             model.iconImage = app.icon;
         }
-
         [results addObject:model];
     }
 
+    // Sort: Pinned first -> Offscreen/hidden -> X position
     [results sortUsingComparator:^NSComparisonResult(MenuBarItemModel *a, MenuBarItemModel *b) {
-        if (a.isOffscreen != b.isOffscreen) {
-            return a.isOffscreen ? NSOrderedAscending : NSOrderedDescending;
-        }
+        if (a.isPinned != b.isPinned) return a.isPinned ? NSOrderedAscending : NSOrderedDescending;
+        if (a.isOffscreen != b.isOffscreen) return a.isOffscreen ? NSOrderedAscending : NSOrderedDescending;
         return (a.frame.origin.x < b.frame.origin.x) ? NSOrderedAscending : NSOrderedDescending;
     }];
 
@@ -458,6 +516,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     if (self.panel && self.panel.isVisible) {
         [self closePanel];
     } else {
+        self.searchQuery = @"";
         [self openPanel];
     }
 }
@@ -499,7 +558,12 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         self.panel.hasShadow = YES;
         self.panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary);
         self.panel.onEscape = ^{
-            [weakSelf closePanel];
+            if (weakSelf.searchQuery.length > 0) {
+                weakSelf.searchQuery = @"";
+                [weakSelf openPanel];
+            } else {
+                [weakSelf closePanel];
+            }
         };
     }
 
@@ -519,12 +583,10 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         [self.panel makeKeyAndOrderFront:nil];
     }
 
-    // Incremental capture: only capture icons missing from cache to eliminate flicker
+    // Incremental capture: only missing icons
     NSMutableArray<MenuBarItemModel *> *missing = [NSMutableArray array];
     for (MenuBarItemModel *m in self.items) {
-        if (!self.iconCache[@(m.windowID)]) {
-            [missing addObject:m];
-        }
+        if (!self.iconCache[@(m.windowID)]) [missing addObject:m];
     }
     if (missing.count > 0) {
         [self captureIconsWithScreenCaptureKitForItems:missing completion:^{
@@ -535,9 +597,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
         }];
     }
 
-    if (self.globalClickMonitor) {
-        [NSEvent removeMonitor:self.globalClickMonitor];
-    }
+    if (self.globalClickMonitor) [NSEvent removeMonitor:self.globalClickMonitor];
     self.globalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
                                                                      handler:^(NSEvent *event) {
         [weakSelf closePanel];
@@ -562,65 +622,79 @@ static OSStatus HotKeyHandler(EventHandlerCallRef nextHandler, EventRef theEvent
     [self.panel setFrameOrigin:NSMakePoint(x, y)];
 }
 
-static NSImage *RoundedMaskImage(CGFloat radius) {
-    CGFloat edge = radius * 2.0 + 2.0;
-    NSImage *mask = [NSImage imageWithSize:NSMakeSize(edge, edge) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        [[NSColor blackColor] setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:dstRect xRadius:radius yRadius:radius] fill];
-        return YES;
-    }];
-    mask.capInsets = NSEdgeInsetsMake(radius, radius, radius, radius);
-    mask.resizingMode = NSImageResizingModeStretch;
-    return mask;
+// MARK: - Search Delegate
+- (void)controlTextDidChange:(NSNotification *)obj {
+    NSTextField *tf = obj.object;
+    self.searchQuery = tf.stringValue ?: @"";
+    [self openPanel];
 }
 
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
+    if (commandSelector == @selector(insertNewline:)) {
+        if (self.filteredItems.count > 0) {
+            [self triggerItem:self.filteredItems.firstObject rightClick:NO];
+        }
+        return YES;
+    }
+    if (commandSelector == @selector(cancelOperation:)) {
+        if (self.searchQuery.length > 0) {
+            self.searchQuery = @"";
+            [self openPanel];
+        } else {
+            [self closePanel];
+        }
+        return YES;
+    }
+    return NO;
+}
+
+// MARK: - Control Center UI
 - (NSView *)buildControlCenterContentWithWidth:(CGFloat)width {
     CGFloat pad = 14.0;
     CGFloat innerW = width - pad * 2;
     BOOL hasAX = AXIsProcessTrusted();
     BOOL hasScreenCap = CGPreflightScreenCaptureAccess();
 
+    NSString *q = [[self.searchQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
     NSMutableArray<MenuBarItemModel *> *displayItems = [NSMutableArray array];
     for (MenuBarItemModel *item in self.items) {
         if (self.showHiddenOnly && !item.isOffscreen) continue;
+        if (q.length > 0) {
+            BOOL match = [[item.displayName lowercaseString] containsString:q] || [[item.ownerName lowercaseString] containsString:q];
+            if (!match) continue;
+        }
         [displayItems addObject:item];
     }
+    self.filteredItems = displayItems;
 
     CGFloat headerH = 50.0;
+    CGFloat searchH = 30.0;
     CGFloat permCount = (hasAX ? 0 : 1) + (hasScreenCap ? 0 : 1);
     CGFloat permAreaH = permCount > 0 ? (permCount * 36.0 + (permCount - 1) * 8.0 + 10.0) : 0.0;
 
-    // 4-column Control Center bento grid
     NSInteger cols = 4;
     CGFloat tileGap = 10.0;
     CGFloat tileW = (innerW - tileGap * (cols - 1)) / cols;
     CGFloat tileH = 54.0;
 
     NSMutableArray<NSValue *> *tileRects = [NSMutableArray arrayWithCapacity:displayItems.count];
-    NSInteger curCol = 0;
-    NSInteger curRow = 0;
+    NSInteger curCol = 0, curRow = 0;
     for (MenuBarItemModel *item in displayItems) {
         NSInteger span = (item.frame.size.width > 58.0) ? 2 : 1;
-        if (curCol + span > cols) {
-            curCol = 0;
-            curRow++;
-        }
+        if (curCol + span > cols) { curCol = 0; curRow++; }
         CGFloat tx = curCol * (tileW + tileGap);
         CGFloat ty = curRow * (tileH + tileGap);
         CGFloat tw = (span == 2) ? (tileW * 2.0 + tileGap) : tileW;
         [tileRects addObject:[NSValue valueWithRect:NSMakeRect(tx, ty, tw, tileH)]];
         curCol += span;
-        if (curCol >= cols) {
-            curCol = 0;
-            curRow++;
-        }
+        if (curCol >= cols) { curCol = 0; curRow++; }
     }
     NSInteger totalRows = (displayItems.count == 0) ? 0 : (curCol > 0 ? curRow + 1 : curRow);
-    CGFloat gridContentH = totalRows > 0 ? (totalRows * tileH + (totalRows - 1) * tileGap) : 84.0;
-    CGFloat scrollH = MIN(gridContentH, 340.0);
-
+    CGFloat gridContentH = totalRows > 0 ? (totalRows * tileH + (totalRows - 1) * tileGap) : 80.0;
+    CGFloat scrollH = MIN(gridContentH, 320.0);
     CGFloat footerH = 30.0;
-    CGFloat totalH = pad + headerH + 12.0 + permAreaH + scrollH + 12.0 + footerH + pad;
+
+    CGFloat totalH = pad + headerH + 10.0 + searchH + 10.0 + permAreaH + scrollH + 12.0 + footerH + pad;
 
     NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, totalH)];
     root.material = NSVisualEffectMaterialHUDWindow;
@@ -638,8 +712,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
 
     // 1. Header Row
     y -= headerH;
-    CGFloat refreshW = 48.0;
-    CGFloat filterW = 54.0;
+    CGFloat refreshW = 48.0, filterW = 54.0;
     CGFloat toggleW = innerW - refreshW - filterW - 16.0;
 
     GlassPillButton *togglePill = [[GlassPillButton alloc] initWithFrame:NSMakeRect(pad, y, toggleW, headerH) radius:24.0];
@@ -663,12 +736,12 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [circleBadge addSubview:eyeIcon];
     [togglePill addSubview:circleBadge];
 
-    NSTextField *tTitle = [NSTextField labelWithString:@"菜单栏收纳"];
+    NSTextField *tTitle = [NSTextField labelWithString:L(@"菜单栏收纳", @"Menu Bar")];
     tTitle.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     tTitle.frame = NSMakeRect(48, 25, toggleW - 56, 17);
     [togglePill addSubview:tTitle];
 
-    NSTextField *tSub = [NSTextField labelWithString:(self.isHidingEnabled ? @"已自动隐藏 · ⌥M" : @"全部展开 · ⌥M")];
+    NSTextField *tSub = [NSTextField labelWithString:(self.isHidingEnabled ? L(@"已自动隐藏 · ⌥M", @"Auto-Hidden · ⌥M") : L(@"全部展开 · ⌥M", @"Expanded · ⌥M"))];
     tSub.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
     tSub.textColor = [NSColor secondaryLabelColor];
     tSub.frame = NSMakeRect(48, 8, toggleW - 56, 15);
@@ -685,7 +758,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     fIcon.image = [NSImage imageWithSystemSymbolName:(self.showHiddenOnly ? @"line.3.horizontal.decrease.circle.fill" : @"square.grid.2x2") accessibilityDescription:nil];
     fIcon.contentTintColor = self.showHiddenOnly ? [NSColor controlAccentColor] : [NSColor labelColor];
     [filterPill addSubview:fIcon];
-    NSTextField *fLabel = [NSTextField labelWithString:(self.showHiddenOnly ? @"仅隐藏" : @"全部")];
+    NSTextField *fLabel = [NSTextField labelWithString:(self.showHiddenOnly ? L(@"仅隐藏", @"Hidden") : L(@"全部", @"All"))];
     fLabel.font = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
     fLabel.textColor = [NSColor secondaryLabelColor];
     fLabel.alignment = NSTextAlignmentCenter;
@@ -694,7 +767,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [root addSubview:filterPill];
 
     GlassPillButton *refreshPill = [[GlassPillButton alloc] initWithFrame:NSMakeRect(pad + toggleW + 8 + filterW + 8, y, refreshW, headerH) radius:24.0];
-    refreshPill.toolTip = @"刷新全部小图标";
+    refreshPill.toolTip = L(@"刷新全部小图标", @"Refresh all icons");
     refreshPill.onClick = ^{
         [weakSelf captureAllIconsWhileVisibleAndOpenPanel:YES];
     };
@@ -704,18 +777,42 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [refreshPill addSubview:rIcon];
     [root addSubview:refreshPill];
 
-    // 2. Permission Banners
+    // 2. Compact Search Bar
+    y -= (10.0 + searchH);
+    NSView *searchBox = [[NSView alloc] initWithFrame:NSMakeRect(pad, y, innerW, searchH)];
+    searchBox.wantsLayer = YES;
+    searchBox.layer.cornerRadius = 15.0;
+    searchBox.layer.backgroundColor = [[NSColor labelColor] colorWithAlphaComponent:0.08].CGColor;
+    searchBox.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
+    searchBox.layer.borderWidth = 0.8;
+
+    NSImageView *magIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 8, 14, 14)];
+    magIcon.image = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:nil];
+    magIcon.contentTintColor = [NSColor secondaryLabelColor];
+    [searchBox addSubview:magIcon];
+
+    NSTextField *searchField = [[NSTextField alloc] initWithFrame:NSMakeRect(28, 5, innerW - 38, 20)];
+    searchField.bordered = NO;
+    searchField.drawsBackground = NO;
+    searchField.focusRingType = NSFocusRingTypeNone;
+    searchField.font = [NSFont systemFontOfSize:12];
+    searchField.placeholderString = L(@"搜索图标（回车触发）...", @"Search icons (Enter to open)...");
+    searchField.stringValue = self.searchQuery ?: @"";
+    searchField.delegate = self;
+    [searchBox addSubview:searchField];
+    [root addSubview:searchBox];
+
+    // 3. Permission Banners
     if (!hasScreenCap) {
         y -= (10.0 + 36.0);
         GlassPillButton *scBanner = [[GlassPillButton alloc] initWithFrame:NSMakeRect(pad, y, innerW, 36.0) radius:16.0];
         scBanner.layer.backgroundColor = [[NSColor systemBlueColor] colorWithAlphaComponent:0.20].CGColor;
         scBanner.onClick = ^{
             CGRequestScreenCaptureAccess();
-            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
-            [[NSWorkspace sharedWorkspace] openURL:url];
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
             [weakSelf closePanel];
         };
-        NSTextField *scText = [NSTextField labelWithString:@"📷 点此开启「录屏权限」以显示真实小图标"];
+        NSTextField *scText = [NSTextField labelWithString:L(@"📷 点此开启「录屏权限」以显示真实小图标", @"📷 Enable Screen Recording to show real icons")];
         scText.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         scText.frame = NSMakeRect(12, 9, innerW - 24, 18);
         [scBanner addSubview:scText];
@@ -727,19 +824,18 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
         GlassPillButton *axBanner = [[GlassPillButton alloc] initWithFrame:NSMakeRect(pad, y, innerW, 36.0) radius:16.0];
         axBanner.layer.backgroundColor = [[NSColor systemOrangeColor] colorWithAlphaComponent:0.20].CGColor;
         axBanner.onClick = ^{
-            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
-            [[NSWorkspace sharedWorkspace] openURL:url];
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
             [weakSelf closePanel];
         };
-        NSTextField *axText = [NSTextField labelWithString:@"⚠️ 点此开启「辅助功能」权限以点击触发图标"];
+        NSTextField *axText = [NSTextField labelWithString:L(@"⚠️ 点此开启「辅助功能」权限以点击触发图标", @"⚠️ Enable Accessibility to click icons")];
         axText.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
         axText.frame = NSMakeRect(12, 9, innerW - 24, 18);
         [axBanner addSubview:axText];
         [root addSubview:axBanner];
     }
 
-    // 3. Bento Grid
-    y -= (12.0 + scrollH);
+    // 4. Bento Grid
+    y -= (10.0 + scrollH);
     NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(pad, y, innerW, scrollH)];
     scrollView.drawsBackground = NO;
     scrollView.hasVerticalScroller = NO;
@@ -748,11 +844,11 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     FlippedView *docView = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, innerW, gridContentH)];
 
     if (displayItems.count == 0) {
-        NSTextField *empty = [NSTextField labelWithString:(self.showHiddenOnly ? @"暂无已收纳图标" : @"未检测到菜单栏图标")];
+        NSTextField *empty = [NSTextField labelWithString:L(@"未找到匹配的菜单栏图标", @"No matching menu bar icons")];
         empty.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
         empty.textColor = [NSColor secondaryLabelColor];
         empty.alignment = NSTextAlignmentCenter;
-        empty.frame = NSMakeRect(0, 30, innerW, 24);
+        empty.frame = NSMakeRect(0, 28, innerW, 24);
         [docView addSubview:empty];
     } else {
         for (NSUInteger i = 0; i < displayItems.count; i++) {
@@ -760,7 +856,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             NSRect tileFrame = [tileRects[i] rectValue];
 
             GlassPillButton *tile = [[GlassPillButton alloc] initWithFrame:tileFrame radius:20.0];
-            tile.toolTip = [NSString stringWithFormat:@"%@（左键触发 / 右键更多）", item.displayName];
+            tile.toolTip = [NSString stringWithFormat:@"%@ (%@)", item.displayName, L(@"左键触发 / 右键更多", @"Left click / Right click for menu")];
             tile.onClick = ^{
                 [weakSelf triggerItem:item rightClick:NO];
             };
@@ -774,7 +870,14 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             iconView.imageScaling = NSImageScaleProportionallyDown;
             [tile addSubview:iconView];
 
-            if (item.isOffscreen) {
+            // Pinned amber dot or hidden blue dot
+            if (item.isPinned) {
+                NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, 6, 6)];
+                dot.wantsLayer = YES;
+                dot.layer.cornerRadius = 3.0;
+                dot.layer.backgroundColor = [NSColor systemOrangeColor].CGColor;
+                [tile addSubview:dot];
+            } else if (item.isOffscreen) {
                 NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, 5, 5)];
                 dot.wantsLayer = YES;
                 dot.layer.cornerRadius = 2.5;
@@ -789,15 +892,15 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     scrollView.documentView = docView;
     [root addSubview:scrollView];
 
-    // 4. Centered Control Center Footer Pill ("管理菜单" like "编辑控制")
+    // 5. Centered Footer Pill ("编辑控制" / "Edit Controls")
     y -= (12.0 + footerH);
-    CGFloat pillW = 104.0;
+    CGFloat pillW = 112.0;
     GlassPillButton *managePill = [[GlassPillButton alloc] initWithFrame:NSMakeRect((width - pillW) / 2.0, y + 1, pillW, 28) radius:14.0];
     __weak GlassPillButton *weakManage = managePill;
     managePill.onClick = ^{
         [weakSelf showManageMenuFromView:weakManage];
     };
-    NSTextField *mLabel = [NSTextField labelWithString:@"编辑控制"];
+    NSTextField *mLabel = [NSTextField labelWithString:L(@"编辑控制", @"Edit Controls")];
     mLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     mLabel.alignment = NSTextAlignmentCenter;
     mLabel.frame = NSMakeRect(0, 6, pillW, 16);
@@ -811,20 +914,26 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
 - (void)showContextMenuForItem:(MenuBarItemModel *)item inView:(NSView *)view event:(NSEvent *)event {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
 
-    NSString *moveTitle = item.isOffscreen ? @"固定到外面菜单栏" : @"收进面板隐藏";
+    NSString *pinTitle = item.isPinned ? L(@"取消置顶", @"Unpin from Top") : L(@"置顶到第一排", @"Pin to Top");
+    NSMenuItem *pinItem = [[NSMenuItem alloc] initWithTitle:pinTitle action:@selector(menuTogglePin:) keyEquivalent:@""];
+    pinItem.target = self;
+    pinItem.representedObject = item;
+    [menu addItem:pinItem];
+
+    NSString *moveTitle = item.isOffscreen ? L(@"固定到外面菜单栏", @"Show on Menu Bar") : L(@"收进面板隐藏", @"Hide in Panel");
     NSMenuItem *moveItem = [[NSMenuItem alloc] initWithTitle:moveTitle action:@selector(menuToggleVisibility:) keyEquivalent:@""];
     moveItem.target = self;
     moveItem.representedObject = item;
     [menu addItem:moveItem];
 
-    NSMenuItem *rightTrigger = [[NSMenuItem alloc] initWithTitle:@"右键触发此图标" action:@selector(menuRightTrigger:) keyEquivalent:@""];
+    NSMenuItem *rightTrigger = [[NSMenuItem alloc] initWithTitle:L(@"右键触发此图标", @"Right-Click Icon") action:@selector(menuRightTrigger:) keyEquivalent:@""];
     rightTrigger.target = self;
     rightTrigger.representedObject = item;
     [menu addItem:rightTrigger];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *ignoreItem = [[NSMenuItem alloc] initWithTitle:@"在面板中忽略此图标" action:@selector(menuIgnoreItem:) keyEquivalent:@""];
+    NSMenuItem *ignoreItem = [[NSMenuItem alloc] initWithTitle:L(@"在面板中忽略此图标", @"Ignore Icon") action:@selector(menuIgnoreItem:) keyEquivalent:@""];
     ignoreItem.target = self;
     ignoreItem.representedObject = item;
     [menu addItem:ignoreItem];
@@ -832,112 +941,21 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [NSMenu popUpContextMenu:menu withEvent:event forView:view];
 }
 
-- (void)menuToggleVisibility:(NSMenuItem *)sender {
+- (void)menuTogglePin:(NSMenuItem *)sender {
     MenuBarItemModel *item = sender.representedObject;
     if (!item) return;
-    [self moveItem:item toOutsideMenuBar:item.isOffscreen];
+    if ([self.pinnedKeys containsObject:item.stableKey]) {
+        [self.pinnedKeys removeObject:item.stableKey];
+    } else {
+        [self.pinnedKeys addObject:item.stableKey];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
+    [self openPanel];
 }
 
-- (void)moveItem:(MenuBarItemModel *)item toOutsideMenuBar:(BOOL)showOutside {
-    NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
-    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-    [self closePanel];
-    [self cancelPendingRehide];
-
-    BOOL restoreHiding = self.isHidingEnabled;
-    if (restoreHiding) {
-        self.spacerItem.length = 18.0;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<MenuBarItemModel *> *latest = [self scanMenuBarWindows];
-        CGRect fromRect = item.frame;
-        for (MenuBarItemModel *m in latest) {
-            if (m.windowID == item.windowID) {
-                fromRect = m.frame;
-                break;
-            }
-        }
-
-        NSWindow *spacerWin = self.spacerItem.button.window;
-        NSWindow *triggerWin = self.triggerItem.button.window;
-        if (spacerWin && triggerWin) {
-            NSRect spacerFrame = spacerWin.frame;
-            NSRect triggerFrame = triggerWin.frame;
-            CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
-            CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
-            // Land strictly between '/' and '⊞' (never onto non-draggable system Control Center/Clock)
-            CGFloat targetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
-            CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
-            CGPoint toPt = CGPointMake(targetX, spacerMidY);
-
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                [self performCommandDragFrom:fromPt to:toPt];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (restoreHiding) {
-                        self.spacerItem.length = 10000.0;
-                    }
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        [self openPanel];
-                    });
-                });
-            });
-            return;
-        }
-
-        if (restoreHiding) {
-            self.spacerItem.length = 10000.0;
-        }
-    });
-}
-
-- (void)performCommandDragFrom:(CGPoint)fromPt to:(CGPoint)toPt {
-    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    if (!source) return;
-
-    CGEventRef moveStart = CGEventCreateMouseEvent(source, kCGEventMouseMoved, fromPt, kCGMouseButtonLeft);
-    CGEventPost(kCGHIDEventTap, moveStart);
-    CFRelease(moveStart);
-    usleep(25000);
-
-    // Explicitly press Command modifier so macOS menu bar enters rearrange mode
-    CGEventRef cmdDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, true);
-    CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, cmdDown);
-    CFRelease(cmdDown);
-    usleep(30000);
-
-    CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, fromPt, kCGMouseButtonLeft);
-    CGEventSetFlags(down, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, down);
-    CFRelease(down);
-    usleep(45000);
-
-    int steps = 16;
-    for (int i = 1; i <= steps; i++) {
-        CGFloat t = (CGFloat)i / (CGFloat)steps;
-        CGPoint cur = CGPointMake(fromPt.x + (toPt.x - fromPt.x) * t, fromPt.y + (toPt.y - fromPt.y) * t);
-        CGEventRef drag = CGEventCreateMouseEvent(source, kCGEventLeftMouseDragged, cur, kCGMouseButtonLeft);
-        CGEventSetFlags(drag, kCGEventFlagMaskCommand);
-        CGEventPost(kCGHIDEventTap, drag);
-        CFRelease(drag);
-        usleep(14000);
-    }
-
-    // Hold briefly at destination so macOS commits the new menu bar slot
-    usleep(80000);
-
-    CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, toPt, kCGMouseButtonLeft);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, up);
-    CFRelease(up);
-    usleep(25000);
-
-    CGEventRef cmdUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, false);
-    CGEventPost(kCGHIDEventTap, cmdUp);
-    CFRelease(cmdUp);
-
-    CFRelease(source);
+- (void)menuToggleVisibility:(NSMenuItem *)sender {
+    MenuBarItemModel *item = sender.representedObject;
+    if (item) [self moveItem:item toOutsideMenuBar:item.isOffscreen];
 }
 
 - (void)menuRightTrigger:(NSMenuItem *)sender {
@@ -956,18 +974,22 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
 - (void)showManageMenuFromView:(NSView *)view {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
 
-    // Launch at Login toggle
     BOOL loginEnabled = NO;
     if (@available(macOS 13.0, *)) {
         loginEnabled = ([SMAppService mainAppService].status == SMAppServiceStatusEnabled);
     }
-    NSMenuItem *loginItem = [[NSMenuItem alloc] initWithTitle:@"开机自动启动" action:@selector(toggleLaunchAtLogin) keyEquivalent:@""];
+    NSMenuItem *loginItem = [[NSMenuItem alloc] initWithTitle:L(@"开机自动启动", @"Launch at Login") action:@selector(toggleLaunchAtLogin) keyEquivalent:@""];
     loginItem.target = self;
     loginItem.state = loginEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:loginItem];
 
+    NSMenuItem *hoverItem = [[NSMenuItem alloc] initWithTitle:L(@"鼠标悬停自动呼出", @"Hover to Open") action:@selector(toggleHoverToOpen) keyEquivalent:@""];
+    hoverItem.target = self;
+    hoverItem.state = self.hoverToOpen ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:hoverItem];
+
     if (self.ignoredKeys.count > 0) {
-        NSString *restoreTitle = [NSString stringWithFormat:@"恢复已忽略图标 (%lu)", (unsigned long)self.ignoredKeys.count];
+        NSString *restoreTitle = [NSString stringWithFormat:@"%@ (%lu)", L(@"恢复已忽略图标", @"Restore Ignored Icons"), (unsigned long)self.ignoredKeys.count];
         NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:restoreTitle action:@selector(restoreIgnoredItems) keyEquivalent:@""];
         restoreItem.target = self;
         [menu addItem:restoreItem];
@@ -975,7 +997,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 MenuCenter" action:@selector(quitApp) keyEquivalent:@"q"];
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:L(@"退出 MenuCenter", @"Quit MenuCenter") action:@selector(quitApp) keyEquivalent:@"q"];
     quitItem.target = self;
     [menu addItem:quitItem];
 
@@ -986,12 +1008,14 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     if (@available(macOS 13.0, *)) {
         SMAppService *svc = [SMAppService mainAppService];
         NSError *err = nil;
-        if (svc.status == SMAppServiceStatusEnabled) {
-            [svc unregisterAndReturnError:&err];
-        } else {
-            [svc registerAndReturnError:&err];
-        }
+        if (svc.status == SMAppServiceStatusEnabled) [svc unregisterAndReturnError:&err];
+        else [svc registerAndReturnError:&err];
     }
+}
+
+- (void)toggleHoverToOpen {
+    self.hoverToOpen = !self.hoverToOpen;
+    [[NSUserDefaults standardUserDefaults] setBool:self.hoverToOpen forKey:kHoverOpenKey];
 }
 
 - (void)restoreIgnoredItems {
@@ -1004,23 +1028,99 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [NSApp terminate:nil];
 }
 
-// MARK: - Trigger & Smart Auto-Rehide
+// MARK: - Trigger, Drag & Smart Auto-Rehide
+- (void)moveItem:(MenuBarItemModel *)item toOutsideMenuBar:(BOOL)showOutside {
+    NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+    [self closePanel];
+    [self cancelPendingRehide];
+
+    BOOL restoreHiding = self.isHidingEnabled;
+    if (restoreHiding) self.spacerItem.length = 18.0;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        NSArray<MenuBarItemModel *> *latest = [self scanMenuBarWindows];
+        CGRect fromRect = item.frame;
+        for (MenuBarItemModel *m in latest) {
+            if (m.windowID == item.windowID) { fromRect = m.frame; break; }
+        }
+
+        NSWindow *spacerWin = self.spacerItem.button.window;
+        NSWindow *triggerWin = self.triggerItem.button.window;
+        if (spacerWin && triggerWin) {
+            NSRect spacerFrame = spacerWin.frame;
+            NSRect triggerFrame = triggerWin.frame;
+            CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
+            CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
+            CGFloat targetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
+            CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
+            CGPoint toPt = CGPointMake(targetX, spacerMidY);
+
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                [self performCommandDragFrom:fromPt to:toPt];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (restoreHiding) self.spacerItem.length = 10000.0;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [self openPanel];
+                    });
+                });
+            });
+            return;
+        }
+
+        if (restoreHiding) self.spacerItem.length = 10000.0;
+    });
+}
+
+- (void)performCommandDragFrom:(CGPoint)fromPt to:(CGPoint)toPt {
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (!source) return;
+
+    CGEventRef moveStart = CGEventCreateMouseEvent(source, kCGEventMouseMoved, fromPt, kCGMouseButtonLeft);
+    CGEventPost(kCGHIDEventTap, moveStart); CFRelease(moveStart);
+    usleep(25000);
+
+    CGEventRef cmdDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, true);
+    CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, cmdDown); CFRelease(cmdDown);
+    usleep(30000);
+
+    CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, fromPt, kCGMouseButtonLeft);
+    CGEventSetFlags(down, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, down); CFRelease(down);
+    usleep(45000);
+
+    int steps = 16;
+    for (int i = 1; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / (CGFloat)steps;
+        CGPoint cur = CGPointMake(fromPt.x + (toPt.x - fromPt.x) * t, fromPt.y + (toPt.y - fromPt.y) * t);
+        CGEventRef drag = CGEventCreateMouseEvent(source, kCGEventLeftMouseDragged, cur, kCGMouseButtonLeft);
+        CGEventSetFlags(drag, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, drag); CFRelease(drag);
+        usleep(14000);
+    }
+
+    usleep(80000);
+
+    CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, toPt, kCGMouseButtonLeft);
+    CGEventSetFlags(up, kCGEventFlagMaskCommand);
+    CGEventPost(kCGHIDEventTap, up); CFRelease(up);
+    usleep(25000);
+
+    CGEventRef cmdUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, false);
+    CGEventPost(kCGHIDEventTap, cmdUp); CFRelease(cmdUp);
+    CFRelease(source);
+}
+
 - (void)cancelPendingRehide {
-    if (self.autoRehideFallback) {
-        dispatch_block_cancel(self.autoRehideFallback);
-        self.autoRehideFallback = nil;
-    }
-    if (self.rehideClickMonitor) {
-        [NSEvent removeMonitor:self.rehideClickMonitor];
-        self.rehideClickMonitor = nil;
-    }
+    if (self.autoRehideFallback) { dispatch_block_cancel(self.autoRehideFallback); self.autoRehideFallback = nil; }
+    if (self.rehideClickMonitor) { [NSEvent removeMonitor:self.rehideClickMonitor]; self.rehideClickMonitor = nil; }
 }
 
 - (void)scheduleSmartRehide {
     [self cancelPendingRehide];
     __weak typeof(self) weakSelf = self;
 
-    // Re-hide shortly after user clicks anywhere outside the top menu bar (finishing menu interaction)
     self.rehideClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
                                                                      handler:^(NSEvent *event) {
         NSPoint loc = [NSEvent mouseLocation];
@@ -1035,7 +1135,6 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
         }
     }];
 
-    // Generous 30s fallback in case user closes menu with Esc
     dispatch_block_t fallback = dispatch_block_create(0, ^{
         [weakSelf cancelPendingRehide];
         weakSelf.isHidingEnabled = YES;
@@ -1060,10 +1159,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             NSArray<MenuBarItemModel *> *latest = [self scanMenuBarWindows];
             CGRect targetFrame = item.frame;
             for (MenuBarItemModel *m in latest) {
-                if (m.windowID == item.windowID) {
-                    targetFrame = m.frame;
-                    break;
-                }
+                if (m.windowID == item.windowID) { targetFrame = m.frame; break; }
             }
             [self performClickAtRect:targetFrame rightClick:isRight];
             [self scheduleSmartRehide];
@@ -1088,16 +1184,11 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     CGEventRef down = CGEventCreateMouseEvent(source, downType, pt, btn);
     CGEventRef up = CGEventCreateMouseEvent(source, upType, pt, btn);
 
-    CGEventPost(kCGHIDEventTap, move);
-    usleep(20000);
-    CGEventPost(kCGHIDEventTap, down);
-    usleep(30000);
+    CGEventPost(kCGHIDEventTap, move); usleep(20000);
+    CGEventPost(kCGHIDEventTap, down); usleep(30000);
     CGEventPost(kCGHIDEventTap, up);
 
-    CFRelease(move);
-    CFRelease(down);
-    CFRelease(up);
-    CFRelease(source);
+    CFRelease(move); CFRelease(down); CFRelease(up); CFRelease(source);
 }
 
 @end

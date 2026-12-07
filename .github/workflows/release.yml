@@ -19,7 +19,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile MenuCenter.app
+      - name: Compile Universal MenuCenter.app (arm64 + x86_64)
         run: |
           APP_DIR="dist/MenuCenter.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -27,19 +27,16 @@ jobs:
 
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            VERSION="2.1.0"
+            VERSION="2.2.0"
           fi
 
-          clang -O2 -fobjc-arc \
-            -framework AppKit \
-            -framework ApplicationServices \
-            -framework Carbon \
-            -framework CoreGraphics \
-            -framework QuartzCore \
-            -framework ScreenCaptureKit \
-            -framework ServiceManagement \
-            MenuCenter.m \
-            -o "$APP_DIR/Contents/MacOS/MenuCenter"
+          FLAGS="-O2 -fobjc-arc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
+
+          clang -target arm64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-arm64
+          clang -target x86_64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-x86_64
+          lipo -create dist/MenuCenter-arm64 dist/MenuCenter-x86_64 -output "$APP_DIR/Contents/MacOS/MenuCenter"
+          rm -f dist/MenuCenter-arm64 dist/MenuCenter-x86_64
+          file "$APP_DIR/Contents/MacOS/MenuCenter"
 
           cat << EOF > "$APP_DIR/Contents/Info.plist"
           <?xml version="1.0" encoding="UTF-8"?>
@@ -74,19 +71,19 @@ jobs:
 
           codesign --force --deep --sign - "$APP_DIR"
 
-      - name: Package zip artifact
+      - name: Package Universal zip artifact
         run: |
           cd dist
-          ditto -c -k --sequesterRsrc --keepParent MenuCenter.app MenuCenter-macOS-arm64.zip
-          shasum -a 256 MenuCenter-macOS-arm64.zip > MenuCenter-macOS-arm64.zip.sha256
+          ditto -c -k --sequesterRsrc --keepParent MenuCenter.app MenuCenter-macOS-universal.zip
+          shasum -a 256 MenuCenter-macOS-universal.zip > MenuCenter-macOS-universal.zip.sha256
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MenuCenter-macOS-arm64
+          name: MenuCenter-macOS-universal
           path: |
-            dist/MenuCenter-macOS-arm64.zip
-            dist/MenuCenter-macOS-arm64.zip.sha256
+            dist/MenuCenter-macOS-universal.zip
+            dist/MenuCenter-macOS-universal.zip.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -94,5 +91,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/MenuCenter-macOS-arm64.zip
-            dist/MenuCenter-macOS-arm64.zip.sha256
+            dist/MenuCenter-macOS-universal.zip
+            dist/MenuCenter-macOS-universal.zip.sha256
