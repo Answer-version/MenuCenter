@@ -1,0 +1,6 @@
+.DS_Store
+.build/
+MenuCenter.app/
+cert/
+*.p12
+*.pem
