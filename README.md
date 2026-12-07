@@ -73,12 +73,6 @@ chmod +x build.sh
 
 ---
 
-## 开源 CI/CD 流水线
-
-本项目内置 GitHub Actions 自动化构建与发布流水线（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：
-- 每次推送到 `main` 或提交 PR 时自动在 `macos-15` 环境验证编译；
-- 推送 `v*` 标签（如 `git tag v2.1.0 && git push --tags`）时自动打包 `MenuCenter-macOS-arm64.zip` 与 SHA-256 校验文件并发布到 GitHub Releases。
-
 ## License
 
 [MIT](LICENSE)
