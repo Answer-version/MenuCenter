@@ -83,6 +83,11 @@ static NSString *L(NSString *zh, NSString *en) {
     [self addTrackingArea:area];
 }
 
+- (NSView *)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    return NSPointInRect(local, self.bounds) ? self : nil;
+}
+
 - (void)mouseEntered:(NSEvent *)event {
     self.isHovering = YES;
     [self updateAppearanceAnimated:YES];
@@ -111,12 +116,7 @@ static NSString *L(NSString *zh, NSString *en) {
 
     if (!self.didDrag) {
         self.didDrag = YES;
-        // Bring dragged tile to front
-        NSView *sv = self.superview;
-        if (sv) {
-            [self removeFromSuperviewWithoutNeedingDisplay];
-            [sv addSubview:self];
-        }
+        self.layer.zPosition = 100.0;
         self.alphaValue = 0.85;
     }
 
@@ -135,6 +135,7 @@ static NSString *L(NSString *zh, NSString *en) {
 - (void)mouseUp:(NSEvent *)event {
     self.isPressed = NO;
     self.alphaValue = 1.0;
+    self.layer.zPosition = 0.0;
     [self updateAppearanceAnimated:YES];
 
     if (self.didDrag) {
@@ -217,6 +218,11 @@ static NSString *L(NSString *zh, NSString *en) {
                                                        userInfo:nil];
     [self addTrackingArea:area];
 }
+- (NSView *)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    return NSPointInRect(local, self.bounds) ? self : nil;
+}
+
 - (void)mouseEntered:(NSEvent *)event {
     if (self.onHoverEnter) self.onHoverEnter();
 }
