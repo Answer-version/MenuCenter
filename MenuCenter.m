@@ -45,6 +45,7 @@ static NSString *L(NSString *zh, NSString *en) {
 @interface GlassPillButton : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
 @property (nonatomic, copy, nullable) void (^onRightClick)(NSEvent *event);
+@property (nonatomic, copy, nullable) void (^onDragMoved)(NSPoint currentPointInSuperview);
 @property (nonatomic, copy, nullable) void (^onDragEnded)(NSPoint dropPointInSuperview);
 @property (nonatomic, assign) BOOL isDraggable;
 @property (nonatomic, assign) BOOL isHovering;
@@ -124,6 +125,11 @@ static NSString *L(NSString *zh, NSString *en) {
     CGFloat newX = self.originalOrigin.x + dx;
     CGFloat newY = self.originalOrigin.y + (flipped ? -dy : dy);
     [self setFrameOrigin:NSMakePoint(newX, newY)];
+
+    if (self.onDragMoved) {
+        NSPoint centerPt = NSMakePoint(NSMidX(self.frame), NSMidY(self.frame));
+        self.onDragMoved(centerPt);
+    }
 }
 
 - (void)mouseUp:(NSEvent *)event {
@@ -907,6 +913,35 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
         empty.frame = NSMakeRect(0, 28, innerW, 24);
         [docView addSubview:empty];
     } else {
+        NSMutableArray<MenuBarItemModel *> *liveItems = [displayItems mutableCopy];
+        NSMutableArray<GlassPillButton *> *liveTiles = [NSMutableArray arrayWithCapacity:displayItems.count];
+        NSMutableArray<NSValue *> *liveRects = [tileRects mutableCopy];
+
+        // Helper block to recompute bento layout frames and animate non-dragged tiles smoothly
+        void (^reflowTiles)(GlassPillButton *draggedTile) = ^(GlassPillButton *draggedTile) {
+            NSInteger cCol = 0, cRow = 0;
+            [liveRects removeAllObjects];
+            for (MenuBarItemModel *m in liveItems) {
+                NSInteger sp = (m.frame.size.width > 58.0) ? 2 : 1;
+                if (cCol + sp > cols) { cCol = 0; cRow++; }
+                CGFloat tx = cCol * (tileW + tileGap);
+                CGFloat ty = cRow * (tileH + tileGap);
+                CGFloat tw = (sp == 2) ? (tileW * 2.0 + tileGap) : tileW;
+                [liveRects addObject:[NSValue valueWithRect:NSMakeRect(tx, ty, tw, tileH)]];
+                cCol += sp;
+                if (cCol >= cols) { cCol = 0; cRow++; }
+            }
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                ctx.duration = 0.16;
+                ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+                for (NSUInteger idx = 0; idx < liveTiles.count; idx++) {
+                    GlassPillButton *t = liveTiles[idx];
+                    if (t == draggedTile) continue;
+                    t.animator.frame = [liveRects[idx] rectValue];
+                }
+            } completionHandler:nil];
+        };
+
         for (NSUInteger i = 0; i < displayItems.count; i++) {
             MenuBarItemModel *item = displayItems[i];
             NSRect tileFrame = [tileRects[i] rectValue];
@@ -921,8 +956,48 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             tile.onRightClick = ^(NSEvent *event) {
                 [weakSelf showContextMenuForItem:item inView:weakTile event:event];
             };
+            tile.onDragMoved = ^(NSPoint centerPt) {
+                GlassPillButton *strongTile = weakTile;
+                if (!strongTile) return;
+                NSUInteger curIdx = [liveTiles indexOfObject:strongTile];
+                if (curIdx == NSNotFound) return;
+
+                // Find which slot the dragged tile center is closest to
+                NSUInteger targetIdx = curIdx;
+                CGFloat bestDist = CGFLOAT_MAX;
+                for (NSUInteger j = 0; j < liveRects.count; j++) {
+                    NSRect r = [liveRects[j] rectValue];
+                    CGFloat d = hypot(centerPt.x - NSMidX(r), centerPt.y - NSMidY(r));
+                    if (d < bestDist) {
+                        bestDist = d;
+                        targetIdx = j;
+                    }
+                }
+
+                if (targetIdx != curIdx) {
+                    MenuBarItemModel *movedModel = liveItems[curIdx];
+                    [liveItems removeObjectAtIndex:curIdx];
+                    [liveItems insertObject:movedModel atIndex:targetIdx];
+
+                    [liveTiles removeObjectAtIndex:curIdx];
+                    [liveTiles insertObject:strongTile atIndex:targetIdx];
+
+                    reflowTiles(strongTile);
+                }
+            };
             tile.onDragEnded = ^(NSPoint dropPt) {
-                [weakSelf handleDragDropForItem:item atPoint:dropPt tileRects:tileRects displayItems:displayItems];
+                GlassPillButton *strongTile = weakTile;
+                [weakSelf commitLiveOrder:liveItems draggedItem:item];
+                if (strongTile) {
+                    NSUInteger finalIdx = [liveTiles indexOfObject:strongTile];
+                    if (finalIdx != NSNotFound && finalIdx < liveRects.count) {
+                        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                            ctx.duration = 0.14;
+                            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+                            strongTile.animator.frame = [liveRects[finalIdx] rectValue];
+                        } completionHandler:nil];
+                    }
+                }
             };
 
             NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 10, tileFrame.size.width - 16, tileFrame.size.height - 20)];
@@ -930,7 +1005,6 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             iconView.imageScaling = NSImageScaleProportionallyDown;
             [tile addSubview:iconView];
 
-            // Pinned amber dot or hidden blue dot
             if (item.isPinned) {
                 NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, 6, 6)];
                 dot.wantsLayer = YES;
@@ -945,6 +1019,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
                 [tile addSubview:dot];
             }
 
+            [liveTiles addObject:tile];
             [docView addSubview:tile];
         }
     }
@@ -970,58 +1045,16 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     return root;
 }
 
-- (void)handleDragDropForItem:(MenuBarItemModel *)draggedItem
-                      atPoint:(NSPoint)dropPt
-                    tileRects:(NSArray<NSValue *> *)tileRects
-                 displayItems:(NSArray<MenuBarItemModel *> *)displayItems {
-    if (displayItems.count < 2) {
-        [self openPanel];
-        return;
-    }
-
-    // Find closest tile center to dropPt
-    NSInteger targetIndex = 0;
-    CGFloat minDist = CGFLOAT_MAX;
-    for (NSUInteger i = 0; i < tileRects.count; i++) {
-        NSRect r = [tileRects[i] rectValue];
-        CGFloat cx = NSMidX(r), cy = NSMidY(r);
-        CGFloat d = hypot(dropPt.x - cx, dropPt.y - cy);
-        if (d < minDist) {
-            minDist = d;
-            targetIndex = (NSInteger)i;
-        }
-    }
-
-    NSMutableArray<NSString *> *order = [NSMutableArray array];
-    for (MenuBarItemModel *m in displayItems) {
+- (void)commitLiveOrder:(NSArray<MenuBarItemModel *> *)liveItems draggedItem:(MenuBarItemModel *)draggedItem {
+    NSMutableArray<NSString *> *order = [NSMutableArray arrayWithCapacity:liveItems.count];
+    for (MenuBarItemModel *m in liveItems) {
         [order addObject:m.stableKey];
     }
-
-    NSUInteger fromIndex = [order indexOfObject:draggedItem.stableKey];
-    if (fromIndex != NSNotFound && fromIndex != (NSUInteger)targetIndex) {
-        [order removeObjectAtIndex:fromIndex];
-        NSUInteger insertAt = MIN((NSUInteger)targetIndex, order.count);
-        [order insertObject:draggedItem.stableKey atIndex:insertAt];
-
-        // Sync pinned state if dropped into/out of pinned section
-        MenuBarItemModel *targetModel = displayItems[targetIndex];
-        if (targetModel.isPinned && !draggedItem.isPinned) {
-            [self.pinnedKeys addObject:draggedItem.stableKey];
-            [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
-        } else if (!targetModel.isPinned && draggedItem.isPinned) {
-            [self.pinnedKeys removeObject:draggedItem.stableKey];
-            [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
-        }
-
-        // Preserve any non-displayed items at the end
-        for (NSString *k in self.customOrder) {
-            if (![order containsObject:k]) [order addObject:k];
-        }
-        self.customOrder = order;
-        [[NSUserDefaults standardUserDefaults] setObject:self.customOrder forKey:kCustomOrderKey];
+    for (NSString *k in self.customOrder) {
+        if (![order containsObject:k]) [order addObject:k];
     }
-
-    [self openPanel];
+    self.customOrder = order;
+    [[NSUserDefaults standardUserDefaults] setObject:self.customOrder forKey:kCustomOrderKey];
 }
 
 // MARK: - Context & Manage Menus
