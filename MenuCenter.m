@@ -114,12 +114,12 @@ static NSString *L(NSString *zh, NSString *en) {
 }
 
 - (void)updateAppearanceAnimated:(BOOL)animated {
-    CGFloat bgAlpha = self.isPressed ? 0.28 : ((self.isHovering || self.isActive) ? 0.20 : 0.10);
-    CGFloat borderAlpha = (self.isHovering || self.isActive) ? 0.45 : 0.22;
+    CGFloat bgAlpha = self.isPressed ? 0.30 : ((self.isHovering || self.isActive) ? 0.22 : 0.13);
+    CGFloat borderAlpha = (self.isHovering || self.isActive) ? 0.45 : 0.24;
     CGFloat scale = self.isPressed ? 0.96 : (self.isHovering ? 1.025 : 1.0);
 
     void (^apply)(void) = ^{
-        self.layer.backgroundColor = [[NSColor labelColor] colorWithAlphaComponent:bgAlpha].CGColor;
+        self.layer.backgroundColor = [[NSColor whiteColor] colorWithAlphaComponent:bgAlpha].CGColor;
         self.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:borderAlpha].CGColor;
         self.layer.borderWidth = 0.85;
 
@@ -697,6 +697,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     CGFloat totalH = pad + headerH + 10.0 + searchH + 10.0 + permAreaH + scrollH + 12.0 + footerH + pad;
 
     NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, totalH)];
+    root.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
     root.material = NSVisualEffectMaterialHUDWindow;
     root.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     root.state = NSVisualEffectStateActive;
@@ -704,7 +705,8 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     root.wantsLayer = YES;
     root.layer.cornerRadius = 26.0;
     root.layer.masksToBounds = YES;
-    root.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.30].CGColor;
+    root.layer.backgroundColor = [[NSColor colorWithCalibratedRed:0.14 green:0.15 blue:0.18 alpha:0.52] CGColor];
+    root.layer.borderColor = [[NSColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
     root.layer.borderWidth = 1.0;
 
     CGFloat y = totalH - pad;
