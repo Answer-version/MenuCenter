@@ -9,6 +9,7 @@
 static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 static NSString * const kPinnedItemsKey  = @"com.menucenter.pinnedKeys";
 static NSString * const kHoverOpenKey    = @"com.menucenter.hoverToOpen";
+static NSString * const kCustomOrderKey  = @"com.menucenter.customOrder";
 
 static BOOL IsChineseLocale(void) {
     static BOOL isZh = NO;
@@ -40,14 +41,19 @@ static NSString *L(NSString *zh, NSString *en) {
 @implementation MenuBarItemModel
 @end
 
-// MARK: - Glass Pill Button
+// MARK: - Glass Pill Button (Supports Click, Right-Click, and Drag-to-Reorder)
 @interface GlassPillButton : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
 @property (nonatomic, copy, nullable) void (^onRightClick)(NSEvent *event);
+@property (nonatomic, copy, nullable) void (^onDragEnded)(NSPoint dropPointInSuperview);
+@property (nonatomic, assign) BOOL isDraggable;
 @property (nonatomic, assign) BOOL isHovering;
 @property (nonatomic, assign) BOOL isPressed;
 @property (nonatomic, assign) BOOL isActive;
 @property (nonatomic, assign) CGFloat pillRadius;
+@property (nonatomic, assign) NSPoint dragStartPointInWindow;
+@property (nonatomic, assign) NSPoint originalOrigin;
+@property (nonatomic, assign) BOOL didDrag;
 @end
 
 @implementation GlassPillButton
@@ -89,12 +95,51 @@ static NSString *L(NSString *zh, NSString *en) {
 
 - (void)mouseDown:(NSEvent *)event {
     self.isPressed = YES;
+    self.didDrag = NO;
+    self.dragStartPointInWindow = event.locationInWindow;
+    self.originalOrigin = self.frame.origin;
     [self updateAppearanceAnimated:YES];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!self.isDraggable) return;
+    NSPoint cur = event.locationInWindow;
+    CGFloat dx = cur.x - self.dragStartPointInWindow.x;
+    CGFloat dy = cur.y - self.dragStartPointInWindow.y;
+    if (!self.didDrag && hypot(dx, dy) < 6.0) return;
+
+    if (!self.didDrag) {
+        self.didDrag = YES;
+        // Bring dragged tile to front
+        NSView *sv = self.superview;
+        if (sv) {
+            [self removeFromSuperviewWithoutNeedingDisplay];
+            [sv addSubview:self];
+        }
+        self.alphaValue = 0.85;
+    }
+
+    // Flipped superview: window Y increases upward, flipped view Y increases downward
+    BOOL flipped = self.superview.isFlipped;
+    CGFloat newX = self.originalOrigin.x + dx;
+    CGFloat newY = self.originalOrigin.y + (flipped ? -dy : dy);
+    [self setFrameOrigin:NSMakePoint(newX, newY)];
 }
 
 - (void)mouseUp:(NSEvent *)event {
     self.isPressed = NO;
+    self.alphaValue = 1.0;
     [self updateAppearanceAnimated:YES];
+
+    if (self.didDrag) {
+        self.didDrag = NO;
+        NSPoint dropPt = [self.superview convertPoint:event.locationInWindow fromView:nil];
+        if (self.onDragEnded) {
+            self.onDragEnded(dropPt);
+        }
+        return;
+    }
+
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSPointInRect(pt, self.bounds) && self.onClick) {
         self.onClick();
@@ -206,6 +251,7 @@ static NSString *L(NSString *zh, NSString *en) {
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSImage *> *iconCache;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ignoredKeys;
 @property (nonatomic, strong) NSMutableSet<NSString *> *pinnedKeys;
+@property (nonatomic, strong) NSMutableArray<NSString *> *customOrder;
 @property (nonatomic, strong, nullable) dispatch_block_t autoRehideFallback;
 @property (nonatomic, assign) EventHotKeyRef hotKeyRef;
 - (void)togglePanel;
@@ -243,6 +289,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     self.ignoredKeys = [NSMutableSet setWithArray:([defaults arrayForKey:kIgnoredItemsKey] ?: @[])];
     self.pinnedKeys  = [NSMutableSet setWithArray:([defaults arrayForKey:kPinnedItemsKey] ?: @[])];
+    self.customOrder = [NSMutableArray arrayWithArray:([defaults arrayForKey:kCustomOrderKey] ?: @[])];
     self.hoverToOpen = [defaults boolForKey:kHoverOpenKey];
 
     if (![defaults objectForKey:@"NSStatusItem Preferred Position com.menucenter.trigger"]) {
@@ -498,9 +545,16 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
         [results addObject:model];
     }
 
-    // Sort: Pinned first -> Offscreen/hidden -> X position
+    // Sort: Pinned first -> Custom dragged order -> Offscreen/hidden -> X position
     [results sortUsingComparator:^NSComparisonResult(MenuBarItemModel *a, MenuBarItemModel *b) {
         if (a.isPinned != b.isPinned) return a.isPinned ? NSOrderedAscending : NSOrderedDescending;
+        NSUInteger idxA = [self.customOrder indexOfObject:a.stableKey];
+        NSUInteger idxB = [self.customOrder indexOfObject:b.stableKey];
+        if (idxA != NSNotFound && idxB != NSNotFound && idxA != idxB) {
+            return (idxA < idxB) ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if (idxA != NSNotFound && idxB == NSNotFound) return NSOrderedAscending;
+        if (idxA == NSNotFound && idxB != NSNotFound) return NSOrderedDescending;
         if (a.isOffscreen != b.isOffscreen) return a.isOffscreen ? NSOrderedAscending : NSOrderedDescending;
         return (a.frame.origin.x < b.frame.origin.x) ? NSOrderedAscending : NSOrderedDescending;
     }];
@@ -858,13 +912,17 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             NSRect tileFrame = [tileRects[i] rectValue];
 
             GlassPillButton *tile = [[GlassPillButton alloc] initWithFrame:tileFrame radius:20.0];
-            tile.toolTip = [NSString stringWithFormat:@"%@ (%@)", item.displayName, L(@"左键触发 / 右键更多", @"Left click / Right click for menu")];
+            tile.isDraggable = YES;
+            tile.toolTip = [NSString stringWithFormat:@"%@ (%@)", item.displayName, L(@"左键触发 / 拖动排序 / 右键更多", @"Click / Drag to reorder / Right-click")];
             tile.onClick = ^{
                 [weakSelf triggerItem:item rightClick:NO];
             };
             __weak GlassPillButton *weakTile = tile;
             tile.onRightClick = ^(NSEvent *event) {
                 [weakSelf showContextMenuForItem:item inView:weakTile event:event];
+            };
+            tile.onDragEnded = ^(NSPoint dropPt) {
+                [weakSelf handleDragDropForItem:item atPoint:dropPt tileRects:tileRects displayItems:displayItems];
             };
 
             NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(8, 10, tileFrame.size.width - 16, tileFrame.size.height - 20)];
@@ -910,6 +968,60 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [root addSubview:managePill];
 
     return root;
+}
+
+- (void)handleDragDropForItem:(MenuBarItemModel *)draggedItem
+                      atPoint:(NSPoint)dropPt
+                    tileRects:(NSArray<NSValue *> *)tileRects
+                 displayItems:(NSArray<MenuBarItemModel *> *)displayItems {
+    if (displayItems.count < 2) {
+        [self openPanel];
+        return;
+    }
+
+    // Find closest tile center to dropPt
+    NSInteger targetIndex = 0;
+    CGFloat minDist = CGFLOAT_MAX;
+    for (NSUInteger i = 0; i < tileRects.count; i++) {
+        NSRect r = [tileRects[i] rectValue];
+        CGFloat cx = NSMidX(r), cy = NSMidY(r);
+        CGFloat d = hypot(dropPt.x - cx, dropPt.y - cy);
+        if (d < minDist) {
+            minDist = d;
+            targetIndex = (NSInteger)i;
+        }
+    }
+
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    for (MenuBarItemModel *m in displayItems) {
+        [order addObject:m.stableKey];
+    }
+
+    NSUInteger fromIndex = [order indexOfObject:draggedItem.stableKey];
+    if (fromIndex != NSNotFound && fromIndex != (NSUInteger)targetIndex) {
+        [order removeObjectAtIndex:fromIndex];
+        NSUInteger insertAt = MIN((NSUInteger)targetIndex, order.count);
+        [order insertObject:draggedItem.stableKey atIndex:insertAt];
+
+        // Sync pinned state if dropped into/out of pinned section
+        MenuBarItemModel *targetModel = displayItems[targetIndex];
+        if (targetModel.isPinned && !draggedItem.isPinned) {
+            [self.pinnedKeys addObject:draggedItem.stableKey];
+            [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
+        } else if (!targetModel.isPinned && draggedItem.isPinned) {
+            [self.pinnedKeys removeObject:draggedItem.stableKey];
+            [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
+        }
+
+        // Preserve any non-displayed items at the end
+        for (NSString *k in self.customOrder) {
+            if (![order containsObject:k]) [order addObject:k];
+        }
+        self.customOrder = order;
+        [[NSUserDefaults standardUserDefaults] setObject:self.customOrder forKey:kCustomOrderKey];
+    }
+
+    [self openPanel];
 }
 
 // MARK: - Context & Manage Menus
@@ -990,6 +1102,12 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     hoverItem.state = self.hoverToOpen ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:hoverItem];
 
+    if (self.customOrder.count > 0) {
+        NSMenuItem *resetOrderItem = [[NSMenuItem alloc] initWithTitle:L(@"重置图标排序", @"Reset Icon Order") action:@selector(resetCustomOrder) keyEquivalent:@""];
+        resetOrderItem.target = self;
+        [menu addItem:resetOrderItem];
+    }
+
     if (self.ignoredKeys.count > 0) {
         NSString *restoreTitle = [NSString stringWithFormat:@"%@ (%lu)", L(@"恢复已忽略图标", @"Restore Ignored Icons"), (unsigned long)self.ignoredKeys.count];
         NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:restoreTitle action:@selector(restoreIgnoredItems) keyEquivalent:@""];
@@ -1018,6 +1136,12 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
 - (void)toggleHoverToOpen {
     self.hoverToOpen = !self.hoverToOpen;
     [[NSUserDefaults standardUserDefaults] setBool:self.hoverToOpen forKey:kHoverOpenKey];
+}
+
+- (void)resetCustomOrder {
+    [self.customOrder removeAllObjects];
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kCustomOrderKey];
+    [self openPanel];
 }
 
 - (void)restoreIgnoredItems {
