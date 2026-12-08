@@ -1154,6 +1154,10 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
         [menu addItem:restoreItem];
     }
 
+    NSMenuItem *updateItem = [[NSMenuItem alloc] initWithTitle:L(@"检查更新...", @"Check for Updates...") action:@selector(checkForUpdates) keyEquivalent:@""];
+    updateItem.target = self;
+    [menu addItem:updateItem];
+
     [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:L(@"退出 MenuCenter", @"Quit MenuCenter") action:@selector(quitApp) keyEquivalent:@"q"];
@@ -1187,6 +1191,56 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     [self.ignoredKeys removeAllObjects];
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kIgnoredItemsKey];
     [self openPanel];
+}
+
+- (void)checkForUpdates {
+    [self closePanel];
+    NSString *currentVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"2.3.0";
+    NSURL *url = [NSURL URLWithString:@"https://api.github.com/repos/Answer-version/MenuCenter/releases/latest"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    [req setValue:@"MenuCenter-Updater" forHTTPHeaderField:@"User-Agent"];
+    req.timeoutInterval = 10.0;
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp activateIgnoringOtherApps:YES];
+            NSAlert *alert = [[NSAlert alloc] init];
+            if (error || !data) {
+                alert.messageText = L(@"检查更新失败", @"Update Check Failed");
+                alert.informativeText = L(@"无法连接到 GitHub，请稍后重试。", @"Could not connect to GitHub. Please try again later.");
+                [alert addButtonWithTitle:L(@"好", @"OK")];
+                [alert runModal];
+                return;
+            }
+
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSString *tagName = json[@"tag_name"];
+            NSString *htmlURL = json[@"html_url"] ?: @"https://github.com/Answer-version/MenuCenter/releases";
+            if (![tagName isKindOfClass:[NSString class]] || tagName.length == 0) {
+                alert.messageText = L(@"已是最新版本", @"You're Up to Date");
+                alert.informativeText = [NSString stringWithFormat:L(@"当前版本 v%@ 已是最新。", @"MenuCenter v%@ is the latest version."), currentVer];
+                [alert addButtonWithTitle:L(@"好", @"OK")];
+                [alert runModal];
+                return;
+            }
+
+            NSString *latestVer = [tagName hasPrefix:@"v"] ? [tagName substringFromIndex:1] : tagName;
+            if ([latestVer compare:currentVer options:NSNumericSearch] == NSOrderedDescending) {
+                alert.messageText = [NSString stringWithFormat:L(@"发现新版本 v%@", @"New Version Available: v%@"), latestVer];
+                alert.informativeText = [NSString stringWithFormat:L(@"当前版本：v%@\n最新版本：v%@\n\n是否前往 GitHub Releases 下载更新？", @"Current: v%@\nLatest: v%@\n\nOpen GitHub Releases to download?"), currentVer, latestVer];
+                [alert addButtonWithTitle:L(@"前往下载", @"Download")];
+                [alert addButtonWithTitle:L(@"稍后", @"Later")];
+                if ([alert runModal] == NSAlertFirstButtonReturn) {
+                    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:htmlURL]];
+                }
+            } else {
+                alert.messageText = L(@"已是最新版本", @"You're Up to Date");
+                alert.informativeText = [NSString stringWithFormat:L(@"当前版本 v%@ 已是最新版本。", @"MenuCenter v%@ is currently the newest version."), currentVer];
+                [alert addButtonWithTitle:L(@"好", @"OK")];
+                [alert runModal];
+            }
+        });
+    }] resume];
 }
 
 - (void)quitApp {
