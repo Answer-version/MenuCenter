@@ -334,19 +334,33 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
 
+    // Wake from sleep & screen unlock listeners
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+                                                           selector:@selector(systemDidWakeOrUnlock:)
+                                                               name:NSWorkspaceDidWakeNotification
+                                                             object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self
+                                                           selector:@selector(systemDidWakeOrUnlock:)
+                                                               name:NSWorkspaceSessionDidBecomeActiveNotification
+                                                             object:nil];
+
     [self captureAllIconsWhileVisibleAndOpenPanel:YES];
 }
 
+- (void)systemDidWakeOrUnlock:(NSNotification *)note {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self captureAllIconsWhileVisibleAndOpenPanel:NO];
+    });
+}
+
 - (void)themeDidChange:(NSNotification *)note {
-    [self.iconCache removeAllObjects];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self captureAllIconsWhileVisibleAndOpenPanel:NO];
     });
 }
 
 - (void)screenParametersDidChange:(NSNotification *)note {
-    [self.iconCache removeAllObjects];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self captureAllIconsWhileVisibleAndOpenPanel:NO];
     });
 }
@@ -441,6 +455,35 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
     });
 }
 
+- (BOOL)isCGImageBlank:(CGImageRef)cgImg {
+    size_t w = CGImageGetWidth(cgImg);
+    size_t h = CGImageGetHeight(cgImg);
+    if (w == 0 || h == 0) return YES;
+
+    size_t sw = MIN(w, (size_t)24);
+    size_t sh = MIN(h, (size_t)24);
+    uint8_t *buf = calloc(sw * sh * 4, 1);
+    if (!buf) return NO;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, sw, sh, 8, sw * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(buf); return NO; }
+
+    CGContextDrawImage(ctx, CGRectMake(0, 0, sw, sh), cgImg);
+    CGContextRelease(ctx);
+
+    BOOL hasVisiblePixel = NO;
+    for (size_t i = 3; i < sw * sh * 4; i += 4) {
+        if (buf[i] > 12) { // non-transparent pixel found
+            hasVisiblePixel = YES;
+            break;
+        }
+    }
+    free(buf);
+    return !hasVisiblePixel;
+}
+
 - (void)captureIconsWithScreenCaptureKitForItems:(NSArray<MenuBarItemModel *> *)models completion:(void (^ _Nullable)(void))completion {
     if (!CGPreflightScreenCaptureAccess() || models.count == 0) {
         if (completion) completion();
@@ -475,7 +518,7 @@ static NSImage *RoundedMaskImage(CGFloat radius) {
             [SCScreenshotManager captureImageWithFilter:filter
                                           configuration:cfg
                                       completionHandler:^(CGImageRef _Nullable sampleBuffer, NSError * _Nullable capErr) {
-                if (sampleBuffer && !capErr) {
+                if (sampleBuffer && !capErr && ![self isCGImageBlank:sampleBuffer]) {
                     NSImage *img = [[NSImage alloc] initWithCGImage:sampleBuffer size:scWin.frame.size];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         model.iconImage = img;
