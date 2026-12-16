@@ -10,6 +10,7 @@ static NSString * const kIgnoredItemsKey = @"com.menucenter.ignoredKeys";
 static NSString * const kPinnedItemsKey  = @"com.menucenter.pinnedKeys";
 static NSString * const kHoverOpenKey    = @"com.menucenter.hoverToOpen";
 static NSString * const kCustomOrderKey  = @"com.menucenter.customOrder";
+static NSString * const kPreferAppIconKey = @"com.menucenter.preferAppIcon";
 
 static BOOL IsChineseLocale(void) {
     static BOOL isZh = NO;
@@ -39,6 +40,7 @@ static NSString *L(NSString *zh, NSString *en) {
 @property (nonatomic, assign) BOOL isPinned;
 @property (nonatomic, strong, nullable) NSImage *iconImage;
 @property (nonatomic, assign) BOOL isLiveCaptured;
+@property (nonatomic, assign) BOOL hasRealAppIcon;
 @end
 
 @implementation MenuBarItemModel
@@ -254,6 +256,7 @@ static NSString *L(NSString *zh, NSString *en) {
 @property (nonatomic, assign) BOOL isHidingEnabled;
 @property (nonatomic, assign) BOOL showHiddenOnly;
 @property (nonatomic, assign) BOOL hoverToOpen;
+@property (nonatomic, assign) BOOL preferColorfulAppIcons;
 @property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, strong) NSArray<MenuBarItemModel *> *items;
 @property (nonatomic, strong) NSArray<MenuBarItemModel *> *filteredItems;
@@ -306,6 +309,12 @@ static BOOL LooksLikeBundleID(NSString *name) {
     self.pinnedKeys  = [NSMutableSet setWithArray:([defaults arrayForKey:kPinnedItemsKey] ?: @[])];
     self.customOrder = [NSMutableArray arrayWithArray:([defaults arrayForKey:kCustomOrderKey] ?: @[])];
     self.hoverToOpen = [defaults boolForKey:kHoverOpenKey];
+    if ([defaults objectForKey:kPreferAppIconKey] == nil) {
+        self.preferColorfulAppIcons = YES;
+        [defaults setBool:YES forKey:kPreferAppIconKey];
+    } else {
+        self.preferColorfulAppIcons = [defaults boolForKey:kPreferAppIconKey];
+    }
 
     if (![defaults objectForKey:@"NSStatusItem Preferred Position com.menucenter.trigger"]) {
         [defaults setDouble:1.0 forKey:@"NSStatusItem Preferred Position com.menucenter.trigger"];
@@ -491,7 +500,15 @@ static BOOL LooksLikeBundleID(NSString *name) {
 
     NSMutableDictionary<NSNumber *, MenuBarItemModel *> *modelMap = [NSMutableDictionary dictionary];
     for (MenuBarItemModel *m in models) {
+        // When colorful app icons are preferred, only live-capture wide status meters or items without an app icon
+        if (self.preferColorfulAppIcons && m.hasRealAppIcon && m.frame.size.width <= 58.0) {
+            continue;
+        }
         modelMap[@(m.windowID)] = m;
+    }
+    if (modelMap.count == 0) {
+        if (completion) completion();
+        return;
     }
 
     [SCShareableContent getShareableContentExcludingDesktopWindows:YES
@@ -595,6 +612,7 @@ static BOOL LooksLikeBundleID(NSString *name) {
             }
             model.displayName = appName ?: detectedBundleID;
             model.iconImage = [[NSWorkspace sharedWorkspace] iconForFile:appURL.path];
+            model.hasRealAppIcon = (model.iconImage != nil);
         } else {
             NSString *lastComp = [detectedBundleID componentsSeparatedByString:@"."].lastObject ?: detectedBundleID;
             model.displayName = lastComp;
@@ -605,11 +623,14 @@ static BOOL LooksLikeBundleID(NSString *name) {
         model.iconImage = [NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:model.displayName];
     }
 
-    // Override with cached live menu bar icon if available
-    NSImage *cached = self.iconCache[model.stableKey];
-    if (cached) {
-        model.iconImage = cached;
-        model.isLiveCaptured = YES;
+    // Keep crisp colorful App Icon for normal icons when preferred; use live capture for wide meters / system items
+    BOOL keepColorfulAppIcon = (self.preferColorfulAppIcons && model.hasRealAppIcon && model.frame.size.width <= 58.0);
+    if (!keepColorfulAppIcon) {
+        NSImage *cached = self.iconCache[model.stableKey];
+        if (cached) {
+            model.iconImage = cached;
+            model.isLiveCaptured = YES;
+        }
     }
 }
 
@@ -1333,6 +1354,11 @@ static BOOL LooksLikeBundleID(NSString *name) {
     hoverItem.state = self.hoverToOpen ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:hoverItem];
 
+    NSMenuItem *colorIconItem = [[NSMenuItem alloc] initWithTitle:L(@"优先显示彩色应用图标", @"Prefer Colorful App Icons") action:@selector(togglePreferColorfulAppIcons) keyEquivalent:@""];
+    colorIconItem.target = self;
+    colorIconItem.state = self.preferColorfulAppIcons ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:colorIconItem];
+
     if (self.customOrder.count > 0) {
         NSMenuItem *resetOrderItem = [[NSMenuItem alloc] initWithTitle:L(@"重置图标排序", @"Reset Icon Order") action:@selector(resetCustomOrder) keyEquivalent:@""];
         resetOrderItem.target = self;
@@ -1371,6 +1397,12 @@ static BOOL LooksLikeBundleID(NSString *name) {
 - (void)toggleHoverToOpen {
     self.hoverToOpen = !self.hoverToOpen;
     [[NSUserDefaults standardUserDefaults] setBool:self.hoverToOpen forKey:kHoverOpenKey];
+}
+
+- (void)togglePreferColorfulAppIcons {
+    self.preferColorfulAppIcons = !self.preferColorfulAppIcons;
+    [[NSUserDefaults standardUserDefaults] setBool:self.preferColorfulAppIcons forKey:kPreferAppIconKey];
+    [self captureAllIconsWhileVisibleAndOpenPanel:YES];
 }
 
 - (void)resetCustomOrder {
