@@ -569,9 +569,19 @@ static BOOL LooksLikeBundleID(NSString *name) {
     NSMutableSet<NSString *> *claimedSlots = [NSMutableSet set];
     NSMutableSet<NSString *> *seenStableKeys = [NSMutableSet set];
 
-    // 2. PRIMARY: Scan AXExtrasMenuBar across all running apps (gives 100% real BundleID, App Icon, and AXPress action!)
+    // 2. PRIMARY: Scan AXExtrasMenuBar across all running apps (third-party apps BEFORE ControlCenter!)
+    BOOL axScannedAny = NO;
+    NSMutableArray<NSValue *> *claimedAXRects = [NSMutableArray array];
+
     if (AXIsProcessTrusted()) {
-        NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+        NSArray<NSRunningApplication *> *rawApps = [[NSWorkspace sharedWorkspace] runningApplications];
+        NSArray<NSRunningApplication *> *apps = [rawApps sortedArrayUsingComparator:^NSComparisonResult(NSRunningApplication *a, NSRunningApplication *b) {
+            BOOL aSys = ([a.bundleIdentifier isEqualToString:@"com.apple.controlcenter"] || [a.bundleIdentifier isEqualToString:@"com.apple.systemuiserver"]);
+            BOOL bSys = ([b.bundleIdentifier isEqualToString:@"com.apple.controlcenter"] || [b.bundleIdentifier isEqualToString:@"com.apple.systemuiserver"]);
+            if (aSys != bSys) return aSys ? NSOrderedDescending : NSOrderedAscending;
+            return NSOrderedSame;
+        }];
+
         for (NSRunningApplication *app in apps) {
             if (app.processIdentifier == myPID) continue;
             NSString *bundleID = app.bundleIdentifier ?: @"";
@@ -601,7 +611,19 @@ static BOOL LooksLikeBundleID(NSString *name) {
                         }
                         if (axFrame.origin.x > screenMaxX - 175.0 && axFrame.size.width > 130.0) continue;
 
-                        // Match to corresponding CGWindow slot (within ±2pt)
+                        // Deduplicate overlapping AX items by frame (prevents ControlCenter proxy duplicates)
+                        BOOL overlapsExisting = NO;
+                        for (NSValue *rv in claimedAXRects) {
+                            CGRect er = [rv rectValue];
+                            if (fabs(er.origin.x - axFrame.origin.x) <= 5.0 && fabs(er.size.width - axFrame.size.width) <= 5.0) {
+                                overlapsExisting = YES;
+                                break;
+                            }
+                        }
+                        if (overlapsExisting) continue;
+                        [claimedAXRects addObject:[NSValue valueWithRect:axFrame]];
+
+                        // Match to corresponding CGWindow slot (within ±6pt)
                         NSString *matchedSlot = nil;
                         CGWindowID matchedWID = 0;
                         BOOL matchedOnScr = NO;
@@ -609,7 +631,7 @@ static BOOL LooksLikeBundleID(NSString *name) {
                             NSArray<NSDictionary *> *grp = cgSlots[sk];
                             CGRect cgR = CGRectZero;
                             CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)grp.firstObject[(id)kCGWindowBounds], &cgR);
-                            if (fabs(cgR.origin.x - axFrame.origin.x) <= 2.5 && fabs(cgR.size.width - axFrame.size.width) <= 2.5) {
+                            if (fabs(cgR.origin.x - axFrame.origin.x) <= 6.0 && fabs(cgR.size.width - axFrame.size.width) <= 6.0) {
                                 matchedSlot = sk;
                                 for (NSDictionary *w in grp) {
                                     NSString *wn = w[(id)kCGWindowName] ?: @"";
@@ -632,6 +654,8 @@ static BOOL LooksLikeBundleID(NSString *name) {
                             if ([claimedSlots containsObject:matchedSlot]) continue;
                             [claimedSlots addObject:matchedSlot];
                         }
+
+                        axScannedAny = YES;
 
                         // Build reboot-proof stableKey
                         BOOL isSystemHost = ([bundleID isEqualToString:@"com.apple.controlcenter"] || [bundleID isEqualToString:@"com.apple.systemuiserver"]);
@@ -706,7 +730,9 @@ static BOOL LooksLikeBundleID(NSString *name) {
         }
     }
 
-    // 3. FALLBACK: Add any remaining unclaimed CGWindow slots (keyed uniquely by windowID so NEVER colliding!)
+    // 3. FALLBACK: Only run CGWindow fallback if AXExtrasMenuBar yielded nothing (e.g. AX permission not yet granted)
+    // This completely prevents duplicate entries when AX already discovered the app's menu bar item!
+    if (!axScannedAny)
     for (NSString *slotKey in cgSlotOrder) {
         if ([claimedSlots containsObject:slotKey]) continue;
         NSArray<NSDictionary *> *group = cgSlots[slotKey];
