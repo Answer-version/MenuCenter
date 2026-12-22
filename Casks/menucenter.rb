@@ -1,5 +1,5 @@
 cask "menucenter" do
-  version "2.6.1"
+  version "2.6.2"
   sha256 :no_check
 
   url "https://github.com/Answer-version/MenuCenter/releases/download/v#{version}/MenuCenter-macOS-universal.zip"

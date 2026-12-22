@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_DIR="/Applications/MenuCenter.app"
 SIGN_ID="MenuCenter Local Signer"
-VERSION="2.6.1"
+VERSION="2.6.2"
 
 pkill -x MenuCenter 2>/dev/null || true
 

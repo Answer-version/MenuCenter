@@ -14,7 +14,7 @@ static NSString * const kPinnedItemsKey   = @"com.menucenter.pinnedKeys";
 static NSString * const kHoverOpenKey     = @"com.menucenter.hoverToOpen";
 static NSString * const kCustomOrderKey   = @"com.menucenter.customOrder";
 static NSString * const kPreferAppIconKey = @"com.menucenter.preferAppIcon";
-static NSString * const kFallbackVersion  = @"2.6.1";
+static NSString * const kFallbackVersion  = @"2.6.2";
 
 static BOOL IsChineseLocale(void) {
     static BOOL isZh = NO;
@@ -1436,6 +1436,7 @@ static BOOL IsSystemMenuHostBundleID(NSString *bundleID) {
     axText.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     axText.frame = NSMakeRect(12, 9, innerW - 24, 18);
     [axBanner addSubview:axText];
+    self.axBanner = axBanner;
     [root addSubview:axBanner];
 
     // 6. ScrollView with overlay auto-hiding scroller
