@@ -17,7 +17,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Compile Universal MenuCenter.app (arm64 + x86_64)
         run: |
@@ -25,15 +27,16 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            VERSION="2.6.2"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(tr -d '[:space:]' < VERSION)"
           fi
 
-          FLAGS="-O2 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
+          FLAGS="-O2 -Wall -Wextra -Werror -fobjc-arc -Isrc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
 
-          clang -target arm64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-arm64
-          clang -target x86_64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-x86_64
+          clang -target arm64-apple-macos14.0 $FLAGS src/*.m -o dist/MenuCenter-arm64
+          clang -target x86_64-apple-macos14.0 $FLAGS src/*.m -o dist/MenuCenter-x86_64
           lipo -create dist/MenuCenter-arm64 dist/MenuCenter-x86_64 -output "$APP_DIR/Contents/MacOS/MenuCenter"
           rm -f dist/MenuCenter-arm64 dist/MenuCenter-x86_64
           file "$APP_DIR/Contents/MacOS/MenuCenter"
@@ -59,6 +62,10 @@ jobs:
               <string>${VERSION}</string>
               <key>CFBundlePackageType</key>
               <string>APPL</string>
+              <key>LSApplicationCategoryType</key>
+              <string>public.app-category.utilities</string>
+              <key>NSHumanReadableCopyright</key>
+              <string>Copyright © 2026 Answer-version. MIT License.</string>
               <key>LSMinimumSystemVersion</key>
               <string>14.0</string>
               <key>LSUIElement</key>
@@ -69,16 +76,22 @@ jobs:
           </plist>
           EOF
 
+          plutil -lint "$APP_DIR/Contents/Info.plist"
           codesign --force --deep --sign - "$APP_DIR"
+          codesign --verify --deep --strict "$APP_DIR"
 
       - name: Package Universal zip artifact
+        id: package
         run: |
           cd dist
           ditto -c -k --sequesterRsrc --keepParent MenuCenter.app MenuCenter-macOS-universal.zip
-          shasum -a 256 MenuCenter-macOS-universal.zip > MenuCenter-macOS-universal.zip.sha256
+          SHA256="$(shasum -a 256 MenuCenter-macOS-universal.zip | awk '{print $1}')"
+          echo "${SHA256}  MenuCenter-macOS-universal.zip" > MenuCenter-macOS-universal.zip.sha256
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "SHA256=${SHA256}"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MenuCenter-macOS-universal
           path: |
@@ -87,9 +100,40 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |
             dist/MenuCenter-macOS-universal.zip
             dist/MenuCenter-macOS-universal.zip.sha256
+
+      - name: Update Homebrew Cask SHA-256 on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA256="${{ steps.package.outputs.sha256 }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          cat << EOF > Casks/menucenter.rb
+          cask "menucenter" do
+            version "${VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/Answer-version/MenuCenter/releases/download/v#{version}/MenuCenter-macOS-universal.zip"
+            name "MenuCenter"
+            desc "Lightweight, native macOS Control Center-style menu bar manager"
+            homepage "https://github.com/Answer-version/MenuCenter"
+
+            depends_on macos: ">= :sonoma"
+
+            app "MenuCenter.app"
+          end
+          EOF
+          echo "${VERSION}" > VERSION
+          if ! git diff --quiet; then
+            git add Casks/menucenter.rb VERSION
+            git commit -m "chore(release): update Homebrew Cask to v${VERSION} [skip ci]"
+            git push origin main
+          fi

@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_DIR="/Applications/MenuCenter.app"
 SIGN_ID="MenuCenter Local Signer"
-VERSION="2.6.2"
+VERSION="$(tr -d '[:space:]' < VERSION)"
 
 pkill -x MenuCenter 2>/dev/null || true
 
@@ -14,6 +14,7 @@ if [ -f "AppIcon.icns" ]; then
 fi
 
 clang -O2 -Wall -Wextra -Werror -fobjc-arc \
+  -Isrc \
   -framework AppKit \
   -framework ApplicationServices \
   -framework Carbon \
@@ -21,7 +22,7 @@ clang -O2 -Wall -Wextra -Werror -fobjc-arc \
   -framework QuartzCore \
   -framework ScreenCaptureKit \
   -framework ServiceManagement \
-  MenuCenter.m \
+  src/*.m \
   -o "$APP_DIR/Contents/MacOS/MenuCenter"
 
 cat << EOF > "$APP_DIR/Contents/Info.plist"
@@ -47,6 +48,8 @@ cat << EOF > "$APP_DIR/Contents/Info.plist"
     <string>APPL</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Answer-version. MIT License.</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
