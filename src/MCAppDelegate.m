@@ -451,9 +451,8 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 
     NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, innerW, 120.0)];
     scrollView.drawsBackground = NO;
-    scrollView.hasVerticalScroller = YES;
-    scrollView.autohidesScrollers = YES;
-    scrollView.scrollerStyle = NSScrollerStyleOverlay;
+    scrollView.hasVerticalScroller = NO;
+    scrollView.hasHorizontalScroller = NO;
     scrollView.borderType = NSNoBorder;
     MCFlippedView *docView = [[MCFlippedView alloc] initWithFrame:NSMakeRect(0, 0, innerW, 120.0)];
     scrollView.documentView = docView;
