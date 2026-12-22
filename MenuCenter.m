@@ -14,7 +14,7 @@ static NSString * const kPinnedItemsKey   = @"com.menucenter.pinnedKeys";
 static NSString * const kHoverOpenKey     = @"com.menucenter.hoverToOpen";
 static NSString * const kCustomOrderKey   = @"com.menucenter.customOrder";
 static NSString * const kPreferAppIconKey = @"com.menucenter.preferAppIcon";
-static NSString * const kFallbackVersion  = @"2.6.0";
+static NSString * const kFallbackVersion  = @"2.6.1";
 
 static BOOL IsChineseLocale(void) {
     static BOOL isZh = NO;
@@ -416,6 +416,14 @@ static BOOL LooksLikeBundleID(NSString *name) {
 @property (nonatomic, strong) NSArray<MenuBarItemModel *> *items;
 @property (nonatomic, strong) NSArray<MenuBarItemModel *> *filteredItems;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSImage *> *iconCache;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSImage *> *appIconCache;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *knownMenuBarPIDs;
+@property (nonatomic, assign) BOOL hasCompletedColdScan;
+@property (nonatomic, assign) BOOL isScanning;
+@property (nonatomic, assign) BOOL pendingFollowUpScan;
+@property (nonatomic, assign) NSUInteger panelAnimToken;
+@property (nonatomic, assign) BOOL isDraggingAnyTile;
+@property (nonatomic, strong) dispatch_queue_t scanQueue;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ignoredKeys;
 @property (nonatomic, strong) NSMutableSet<NSString *> *pinnedKeys;
 @property (nonatomic, strong) NSMutableArray<NSString *> *customOrder;
@@ -439,6 +447,10 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     self.showHiddenOnly = NO;
     self.searchQuery = @"";
     self.iconCache = [NSMutableDictionary dictionary];
+    self.appIconCache = [NSMutableDictionary dictionary];
+    self.knownMenuBarPIDs = [NSMutableSet set];
+    self.scanQueue = dispatch_queue_create("com.menucenter.scan", DISPATCH_QUEUE_SERIAL);
+    self.items = @[];
     self.liveItems = [NSMutableArray array];
     self.liveTiles = [NSMutableArray array];
     self.liveRects = [NSMutableArray array];
@@ -450,11 +462,15 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(themeDidChange:) name:@"AppleInterfaceThemeChangedNotification" object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(appDidLaunch:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(appDidTerminate:) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(screenParametersDidChange:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(systemDidWakeOrUnlock:) name:NSWorkspaceDidWakeNotification object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(systemDidWakeOrUnlock:) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
 
-    [self captureAllIconsWhileVisibleAndOpenPanel:YES];
+    // Fast background cold scan on launch, then open panel instantly once populated
+    [self refreshItemsAsyncWithFullProbe:YES completion:^{
+        [self captureAllIconsWhileVisibleAndOpenPanel:YES];
+    }];
 }
 
 - (void)applicationWillTerminate:(NSNotification * __unused)notification {
@@ -544,23 +560,54 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 }
 
 - (void)refreshAfterEnvironmentChange {
-    [self refreshItems];
-    // Avoid flashing the menu bar open/closed when no item needs live capture!
-    if ([self itemsNeedingLiveCaptureFrom:self.items].count > 0 && CGPreflightScreenCaptureAccess()) {
-        [self captureAllIconsWhileVisibleAndOpenPanel:NO];
-    } else if (self.panel && self.panel.isVisible) {
-        [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+    [self refreshItemsAsyncWithFullProbe:NO completion:^{
+        if ([self itemsNeedingLiveCaptureFrom:self.items].count > 0 && CGPreflightScreenCaptureAccess()) {
+            [self captureAllIconsWhileVisibleAndOpenPanel:NO];
+        } else if (self.panel && self.panel.isVisible && !self.isDraggingAnyTile) {
+            [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        }
+    }];
+}
+
+- (void)appDidTerminate:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (app) {
+        [self.knownMenuBarPIDs removeObject:@(app.processIdentifier)];
     }
 }
 
-- (void)appDidLaunch:(NSNotification * __unused)note {
+- (void)appDidLaunch:(NSNotification *)note {
+    NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+    if (!app) return;
+    pid_t launchedPID = app.processIdentifier;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self refreshItems];
-        NSMutableArray<MenuBarItemModel *> *missing = [NSMutableArray array];
-        for (MenuBarItemModel *m in [self itemsNeedingLiveCaptureFrom:self.items]) {
-            if (!self.iconCache[m.stableKey]) [missing addObject:m];
-        }
-        if (missing.count > 0) [self captureIconsWithScreenCaptureKitForItems:missing completion:nil];
+        // Probe only the newly launched PID off-main-thread
+        dispatch_async(self.scanQueue, ^{
+            AXUIElementRef axApp = AXUIElementCreateApplication(launchedPID);
+            AXUIElementSetMessagingTimeout(axApp, 0.12f);
+            CFTypeRef bar = NULL;
+            BOOL hasMenuBar = NO;
+            if (AXUIElementCopyAttributeValue(axApp, CFSTR("AXExtrasMenuBar"), &bar) == kAXErrorSuccess && bar) {
+                CFTypeRef ch = NULL;
+                if (AXUIElementCopyAttributeValue((AXUIElementRef)bar, kAXChildrenAttribute, &ch) == kAXErrorSuccess && ch) {
+                    NSArray *arr = (__bridge_transfer NSArray *)ch;
+                    hasMenuBar = (arr.count > 0);
+                }
+                CFRelease(bar);
+            }
+            CFRelease(axApp);
+            if (!hasMenuBar) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.knownMenuBarPIDs addObject:@(launchedPID)];
+                [self refreshItemsAsyncWithFullProbe:NO completion:^{
+                    NSMutableArray<MenuBarItemModel *> *missing = [NSMutableArray array];
+                    for (MenuBarItemModel *m in [self itemsNeedingLiveCaptureFrom:self.items]) {
+                        if (!self.iconCache[m.stableKey]) [missing addObject:m];
+                    }
+                    if (missing.count > 0) [self captureIconsWithScreenCaptureKitForItems:missing completion:nil];
+                }];
+            });
+        });
     });
 }
 
@@ -645,27 +692,31 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 }
 
 - (void)captureAllIconsWhileVisibleAndOpenPanel:(BOOL)shouldOpen {
-    [self refreshItems];
     NSArray<MenuBarItemModel *> *targets = [self itemsNeedingLiveCaptureFrom:self.items];
     if (!CGPreflightScreenCaptureAccess() || targets.count == 0) {
-        if (shouldOpen || (self.panel && self.panel.isVisible)) [self openPanel];
+        if (shouldOpen) {
+            [self openPanel];
+        } else if (self.panel && self.panel.isVisible && !self.isDraggingAnyTile) {
+            [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        }
         return;
     }
 
     BOOL restoreHiding = self.isHidingEnabled;
     if (restoreHiding) self.spacerItem.length = 18.0;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self refreshItems];
-        [self captureIconsWithScreenCaptureKitForItems:self.items completion:^{
-            if (restoreHiding) self.spacerItem.length = [self computedHideSpacerLength];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (shouldOpen) {
-                    [self openPanel];
-                } else if (self.panel && self.panel.isVisible) {
-                    [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
-                }
-            });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self refreshItemsAsyncWithFullProbe:NO completion:^{
+            [self captureIconsWithScreenCaptureKitForItems:self.items completion:^{
+                if (restoreHiding) self.spacerItem.length = [self computedHideSpacerLength];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (shouldOpen) {
+                        [self openPanel];
+                    } else if (self.panel && self.panel.isVisible && !self.isDraggingAnyTile) {
+                        [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+                    }
+                });
+            }];
         }];
     });
 }
@@ -756,6 +807,27 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     return self.triggerItem.button.window.screen ?: [NSScreen mainScreen];
 }
 
+static BOOL IsAppCandidateForMenuBar(NSRunningApplication *app, pid_t myPID) {
+    if (!app || app.processIdentifier == myPID) return NO;
+    NSString *bundleID = app.bundleIdentifier ?: @"";
+    if ([bundleID isEqualToString:@"com.menucenter.app"]) return NO;
+    if (app.activationPolicy == NSApplicationActivationPolicyProhibited) return NO;
+    NSString *name = app.localizedName ?: @"";
+    if ([name containsString:@"AutoFill"] || [name containsString:@"自动填充"] ||
+        [name containsString:@"Web Content"] || [name containsString:@"网页内容"] ||
+        [name containsString:@"Open and Save Panel"] || [name containsString:@"QuickLook"] ||
+        [name containsString:@"ViewService"]) {
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL IsSystemMenuHostBundleID(NSString *bundleID) {
+    return ([bundleID isEqualToString:@"com.apple.controlcenter"] ||
+            [bundleID isEqualToString:@"com.apple.systemuiserver"] ||
+            [bundleID isEqualToString:@"com.apple.TextInputMenuAgent"]);
+}
+
 // Compute physical notch X-range in Quartz global coordinates (nil/empty if no notch)
 - (BOOL)isFrameOccludedByNotch:(CGRect)bounds onScreen:(NSScreen *)screen {
     if (!screen) return NO;
@@ -768,308 +840,433 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     return (CGRectGetMaxX(bounds) > notchMinX + 1.0 && CGRectGetMinX(bounds) < notchMaxX - 1.0);
 }
 
-// MARK: - Unified AXExtrasMenuBar + Hybrid CGWindowList Scanner
-- (NSArray<MenuBarItemModel *> *)scanMenuBarWindows {
-    pid_t myPID = [[NSProcessInfo processInfo] processIdentifier];
-    NSScreen *activeScreen = [self activeMenuBarScreen];
-    CGFloat screenMinX = activeScreen ? activeScreen.frame.origin.x : 0.0;
-    CGFloat screenMaxX = activeScreen ? NSMaxX(activeScreen.frame) : 1440.0;
-
-    // 1. Collect CGWindow layer-25 menu bar windows indexed by rounded (x, w) slot
-    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *cgSlots = [NSMutableDictionary dictionary];
-    NSMutableArray<NSString *> *cgSlotOrder = [NSMutableArray array];
-    CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
-    if (windowList) {
-        NSArray *windows = (__bridge_transfer NSArray *)windowList;
-        for (NSDictionary *info in windows) {
-            if ([info[(id)kCGWindowLayer] integerValue] != 25) continue;
-            if ([info[(id)kCGWindowOwnerPID] intValue] == myPID) continue;
-            NSDictionary *bd = info[(id)kCGWindowBounds];
-            CGRect r = CGRectZero;
-            if (!bd || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r)) continue;
-            if (r.origin.y > 5.0 || r.size.width < 12.0 || r.size.width > 360.0 || r.size.height < 18.0 || r.size.height > 48.0) continue;
-            NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
-            if ([owner isEqualToString:@"Window Server"]) continue;
-
-            NSString *slotKey = [NSString stringWithFormat:@"%d_%d", (int)llround(r.origin.x), (int)llround(r.size.width)];
-            NSMutableArray *arr = cgSlots[slotKey];
-            if (!arr) { arr = [NSMutableArray array]; cgSlots[slotKey] = arr; [cgSlotOrder addObject:slotKey]; }
-            [arr addObject:info];
+// MARK: - Fast Parallel Off-Main-Thread AXExtrasMenuBar + Hybrid CGWindowList Scanner
+- (NSImage *)cachedAppIconForBundleID:(NSString *)bundleID app:(nullable NSRunningApplication *)app fallbackName:(NSString *)fallbackName hasRealIcon:(BOOL *)outHasReal {
+    if (bundleID.length > 0) {
+        NSImage *cached = self.appIconCache[bundleID];
+        if (cached) {
+            if (outHasReal) *outHasReal = YES;
+            return cached;
         }
     }
-
-    NSMutableArray<MenuBarItemModel *> *results = [NSMutableArray array];
-    NSMutableSet<NSString *> *claimedSlots = [NSMutableSet set];
-    NSMutableSet<NSString *> *seenStableKeys = [NSMutableSet set];
-    NSMutableArray<NSValue *> *claimedAXRects = [NSMutableArray array];
-    BOOL axScannedAny = NO;
-
-    // 2. PRIMARY: Scan AXExtrasMenuBar (third-party apps BEFORE ControlCenter)
-    if (AXIsProcessTrusted()) {
-        NSArray<NSRunningApplication *> *rawApps = [[NSWorkspace sharedWorkspace] runningApplications];
-        NSArray<NSRunningApplication *> *apps = [rawApps sortedArrayUsingComparator:^NSComparisonResult(NSRunningApplication *a, NSRunningApplication *b) {
-            BOOL aSys = ([a.bundleIdentifier isEqualToString:@"com.apple.controlcenter"] || [a.bundleIdentifier isEqualToString:@"com.apple.systemuiserver"]);
-            BOOL bSys = ([b.bundleIdentifier isEqualToString:@"com.apple.controlcenter"] || [b.bundleIdentifier isEqualToString:@"com.apple.systemuiserver"]);
-            if (aSys != bSys) return aSys ? NSOrderedDescending : NSOrderedAscending;
-            return NSOrderedSame;
-        }];
-
-        for (NSRunningApplication *app in apps) {
-            if (app.processIdentifier == myPID) continue;
-            NSString *bundleID = app.bundleIdentifier ?: @"";
-            if ([bundleID isEqualToString:@"com.menucenter.app"]) continue;
-
-            AXUIElementRef axApp = AXUIElementCreateApplication(app.processIdentifier);
-            CFTypeRef extrasBar = NULL;
-            if (AXUIElementCopyAttributeValue(axApp, CFSTR("AXExtrasMenuBar"), &extrasBar) == kAXErrorSuccess && extrasBar) {
-                CFTypeRef children = NULL;
-                if (AXUIElementCopyAttributeValue((AXUIElementRef)extrasBar, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
-                    NSArray *axItems = (__bridge_transfer NSArray *)children;
-                    for (NSUInteger idx = 0; idx < axItems.count; idx++) {
-                        AXUIElementRef axItem = (__bridge AXUIElementRef)axItems[idx];
-                        CGRect axFrame = CGRectZero;
-                        if (!AXCopyFrame(axItem, &axFrame)) continue;
-                        if (axFrame.size.width < 10.0 || axFrame.size.width > 360.0 || axFrame.size.height < 14.0 || axFrame.size.height > 52.0) continue;
-
-                        NSString *axTitle = AXCopyStringAttr(axItem, kAXTitleAttribute) ?: @"";
-                        NSString *axDesc  = AXCopyStringAttr(axItem, kAXDescriptionAttribute) ?: @"";
-                        NSString *axIdent = AXCopyStringAttr(axItem, CFSTR("AXIdentifier")) ?: @"";
-
-                        if ([axIdent hasPrefix:@"com.menucenter."] ||
-                            [axIdent isEqualToString:@"Clock"] || [axDesc isEqualToString:@"时钟"] || [axDesc isEqualToString:@"Clock"] ||
-                            [axIdent hasPrefix:@"BentoBox"] || [axDesc isEqualToString:@"控制中心"] || [axDesc isEqualToString:@"Control Center"]) {
-                            continue;
-                        }
-                        if (axFrame.origin.x > screenMaxX - 175.0 && axFrame.size.width > 130.0) continue;
-
-                        // Only deduplicate overlapping AX items when coordinates are valid (avoid collapsing x==0 placeholders)
-                        BOOL hasValidX = (fabs(axFrame.origin.x) > 0.5);
-                        if (hasValidX) {
-                            BOOL overlapsExisting = NO;
-                            for (NSValue *rv in claimedAXRects) {
-                                CGRect er = [rv rectValue];
-                                if (fabs(er.origin.x - axFrame.origin.x) <= 5.0 && fabs(er.size.width - axFrame.size.width) <= 5.0) {
-                                    overlapsExisting = YES;
-                                    break;
-                                }
-                            }
-                            if (overlapsExisting) continue;
-                            [claimedAXRects addObject:[NSValue valueWithRect:axFrame]];
-                        }
-
-                        // Match corresponding CGWindow slot within ±6pt
-                        NSString *matchedSlot = nil;
-                        CGWindowID matchedWID = 0;
-                        BOOL matchedOnScr = NO;
-                        for (NSString *sk in cgSlotOrder) {
-                            NSArray<NSDictionary *> *grp = cgSlots[sk];
-                            CGRect cgR = CGRectZero;
-                            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)grp.firstObject[(id)kCGWindowBounds], &cgR);
-                            if (fabs(cgR.origin.x - axFrame.origin.x) <= 6.0 && fabs(cgR.size.width - axFrame.size.width) <= 6.0) {
-                                matchedSlot = sk;
-                                for (NSDictionary *w in grp) {
-                                    NSString *wn = w[(id)kCGWindowName] ?: @"";
-                                    BOOL isProxy = LooksLikeBundleID(wn) && ![wn hasSuffix:@".statusItem"] && ![wn hasPrefix:@"com.apple.menuextra."];
-                                    if (!isProxy) {
-                                        matchedWID = (CGWindowID)[w[(id)kCGWindowNumber] unsignedIntValue];
-                                        matchedOnScr = [w[(id)kCGWindowIsOnscreen] boolValue];
-                                        break;
-                                    }
-                                }
-                                if (matchedWID == 0) {
-                                    matchedWID = (CGWindowID)[grp.firstObject[(id)kCGWindowNumber] unsignedIntValue];
-                                    matchedOnScr = [grp.firstObject[(id)kCGWindowIsOnscreen] boolValue];
-                                }
-                                break;
-                            }
-                        }
-
-                        if (matchedSlot) {
-                            if ([claimedSlots containsObject:matchedSlot]) continue;
-                            [claimedSlots addObject:matchedSlot];
-                        }
-
-                        axScannedAny = YES;
-
-                        BOOL isSystemHost = ([bundleID isEqualToString:@"com.apple.controlcenter"] || [bundleID isEqualToString:@"com.apple.systemuiserver"]);
-                        NSString *stableKey = nil;
-                        if (isSystemHost) {
-                            NSString *subKey = axIdent.length > 0 ? axIdent : (axDesc.length > 0 ? axDesc : (axTitle.length > 0 ? axTitle : [NSString stringWithFormat:@"%lu", (unsigned long)idx]));
-                            stableKey = [NSString stringWithFormat:@"%@::%@", bundleID, subKey];
-                        } else if (bundleID.length > 0) {
-                            stableKey = (axItems.count > 1) ? [NSString stringWithFormat:@"%@#%lu", bundleID, (unsigned long)idx] : bundleID;
-                        } else {
-                            stableKey = [NSString stringWithFormat:@"pid%d#%lu", app.processIdentifier, (unsigned long)idx];
-                        }
-
-                        if ([self.ignoredKeys containsObject:stableKey] || [seenStableKeys containsObject:stableKey]) continue;
-                        [seenStableKeys addObject:stableKey];
-
-                        MenuBarItemModel *model = [[MenuBarItemModel alloc] init];
-                        model.windowID = matchedWID;
-                        model.ownerPID = app.processIdentifier;
-                        model.ownerName = app.localizedName ?: bundleID;
-                        model.bundleID = bundleID;
-                        model.stableKey = stableKey;
-                        model.frame = axFrame;
-                        BOOL inNotch = [self isFrameOccludedByNotch:axFrame onScreen:activeScreen];
-                        model.isOnScreen = (matchedOnScr && !inNotch && axFrame.origin.x >= screenMinX && CGRectGetMaxX(axFrame) <= screenMaxX);
-                        model.isOffscreen = !model.isOnScreen;
-                        model.isPinned = [self.pinnedKeys containsObject:stableKey];
-                        model.axElement = (__bridge id)axItem;
-
-                        if (isSystemHost) {
-                            model.displayName = axDesc.length > 0 ? axDesc : (axTitle.length > 0 ? axTitle : (axIdent.length > 0 ? axIdent : model.ownerName));
-                            if ([axIdent containsString:@"WiFi"] || [axDesc containsString:@"Wi-Fi"] || [axDesc containsString:@"无线"]) {
-                                model.iconImage = [NSImage imageWithSystemSymbolName:@"wifi" accessibilityDescription:@"Wi-Fi"];
-                            } else if ([axIdent containsString:@"Battery"] || [axDesc containsString:@"电池"] || [axDesc containsString:@"Battery"]) {
-                                model.iconImage = [NSImage imageWithSystemSymbolName:@"battery.100" accessibilityDescription:@"Battery"];
-                            } else if ([axIdent containsString:@"vpn"] || [axDesc containsString:@"VPN"]) {
-                                model.iconImage = [NSImage imageWithSystemSymbolName:@"network.badge.shield.half.filled" accessibilityDescription:@"VPN"];
-                            } else {
-                                model.iconImage = [NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:model.displayName];
-                            }
-                            model.iconImage.template = YES;
-                        } else if ([bundleID isEqualToString:@"com.apple.TextInputMenuAgent"]) {
-                            model.displayName = L(@"输入法", @"Input Source");
-                            model.iconImage = [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:@"Input"];
-                            model.iconImage.template = YES;
-                        } else {
-                            model.displayName = app.localizedName.length > 0 ? app.localizedName : (axDesc.length > 0 ? axDesc : bundleID);
-                            NSImage *realIcon = app.icon;
-                            if (!realIcon && app.bundleURL) {
-                                realIcon = [[NSWorkspace sharedWorkspace] iconForFile:app.bundleURL.path];
-                            }
-                            model.iconImage = realIcon ?: [NSImage imageWithSystemSymbolName:@"app.fill" accessibilityDescription:model.displayName];
-                            model.hasRealAppIcon = (realIcon != nil);
-                        }
-
-                        BOOL keepColorful = (self.preferColorfulAppIcons && model.hasRealAppIcon && axFrame.size.width <= 58.0);
-                        if (!keepColorful) {
-                            NSImage *cached = self.iconCache[model.stableKey];
-                            if (cached) {
-                                model.iconImage = cached;
-                                model.isLiveCaptured = YES;
-                            }
-                        }
-                        [results addObject:model];
-                    }
-                }
-                CFRelease(extrasBar);
-            }
-            CFRelease(axApp);
-        }
+    NSImage *realIcon = app.icon;
+    if (!realIcon && app.bundleURL) {
+        realIcon = [[NSWorkspace sharedWorkspace] iconForFile:app.bundleURL.path];
     }
-
-    // 3. HYBRID FALLBACK:
-    //    - If AX yielded nothing (permission missing), scan all CGWindow slots.
-    //    - If AX succeeded, only supplement truly unclaimed, non-overlapping slots with a real identifier
-    //      (avoids duplicate Item-0 ghosts while still capturing extras without AXExtrasMenuBar).
-    for (NSString *slotKey in cgSlotOrder) {
-        if ([claimedSlots containsObject:slotKey]) continue;
-        NSArray<NSDictionary *> *group = cgSlots[slotKey];
-        if (group.count == 0) continue;
-
-        BOOL skipSlot = NO;
-        NSDictionary *visualWin = nil;
-        NSString *detectedBundleID = nil;
-        NSString *specificName = nil;
-
-        for (NSDictionary *info in group) {
-            NSString *name = info[(id)kCGWindowName] ?: @"";
-            if ([name hasPrefix:@"com.menucenter."] || [name isEqualToString:@"Clock"] || [name hasPrefix:@"BentoBox"]) {
-                skipSlot = YES; break;
-            }
-            if (LooksLikeBundleID(name)) {
-                if (!detectedBundleID || name.length < detectedBundleID.length) detectedBundleID = name;
-            } else if (name.length > 0 && ![name hasPrefix:@"Item-"]) {
-                specificName = name;
-            }
-            BOOL isProxy = LooksLikeBundleID(name) && ![name hasSuffix:@".statusItem"] && ![name hasPrefix:@"com.apple.menuextra."];
-            if (!isProxy && (!visualWin || [info[(id)kCGWindowIsOnscreen] boolValue])) {
-                visualWin = info;
-            }
-        }
-        if (skipSlot) continue;
-
-        // When AX already ran, skip anonymous "Item-0" windows to guarantee zero duplicates
-        if (axScannedAny && !detectedBundleID && !specificName) continue;
-
-        NSDictionary *chosen = visualWin ?: group.firstObject;
-        CGRect bounds = CGRectZero;
-        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)chosen[(id)kCGWindowBounds], &bounds);
-        if (bounds.origin.x > screenMaxX - 175.0 && bounds.size.width > 130.0) continue;
-
-        if (axScannedAny) {
-            BOOL nearAX = NO;
-            for (NSValue *rv in claimedAXRects) {
-                CGRect er = [rv rectValue];
-                if (fabs(er.origin.x - bounds.origin.x) <= 10.0 && fabs(er.size.width - bounds.size.width) <= 6.0) {
-                    nearAX = YES;
-                    break;
-                }
-            }
-            if (nearAX) continue;
-        }
-
-        CGWindowID wid = (CGWindowID)[chosen[(id)kCGWindowNumber] unsignedIntValue];
-        NSString *stableKey = detectedBundleID ?: (specificName ?: [NSString stringWithFormat:@"wid-%u", wid]);
-        if ([self.ignoredKeys containsObject:stableKey] || [seenStableKeys containsObject:stableKey]) continue;
-        [seenStableKeys addObject:stableKey];
-
-        MenuBarItemModel *model = [[MenuBarItemModel alloc] init];
-        model.windowID = wid;
-        model.ownerPID = (pid_t)[chosen[(id)kCGWindowOwnerPID] intValue];
-        model.ownerName = chosen[(id)kCGWindowOwnerName] ?: @"App";
-        model.bundleID = detectedBundleID;
-        model.stableKey = stableKey;
-        model.frame = bounds;
-        BOOL inNotch = [self isFrameOccludedByNotch:bounds onScreen:activeScreen];
-        BOOL cgOnScr = [chosen[(id)kCGWindowIsOnscreen] boolValue];
-        model.isOnScreen = (cgOnScr && !inNotch && bounds.origin.x >= screenMinX && CGRectGetMaxX(bounds) <= screenMaxX);
-        model.isOffscreen = !model.isOnScreen;
-        model.isPinned = [self.pinnedKeys containsObject:stableKey];
-
-        if (detectedBundleID.length > 0) {
-            NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:detectedBundleID];
-            if (appURL) {
-                NSString *appName = [[NSFileManager defaultManager] displayNameAtPath:appURL.path];
-                if ([appName hasSuffix:@".app"]) appName = [appName substringToIndex:appName.length - 4];
-                model.displayName = appName ?: detectedBundleID;
-                model.iconImage = [[NSWorkspace sharedWorkspace] iconForFile:appURL.path];
-                model.hasRealAppIcon = (model.iconImage != nil);
-            }
-        }
-        if (!model.displayName) model.displayName = specificName ?: model.ownerName;
-        if (!model.iconImage) {
-            model.iconImage = [NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:model.displayName];
-            model.iconImage.template = YES;
-        }
-
-        BOOL keepColorful = (self.preferColorfulAppIcons && model.hasRealAppIcon && bounds.size.width <= 58.0);
-        if (!keepColorful) {
-            NSImage *cached = self.iconCache[model.stableKey];
-            if (cached) { model.iconImage = cached; model.isLiveCaptured = YES; }
-        }
-        [results addObject:model];
+    if (!realIcon && bundleID.length > 0) {
+        NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bundleID];
+        if (appURL) realIcon = [[NSWorkspace sharedWorkspace] iconForFile:appURL.path];
     }
+    if (realIcon) {
+        if (bundleID.length > 0) self.appIconCache[bundleID] = realIcon;
+        if (outHasReal) *outHasReal = YES;
+        return realIcon;
+    }
+    if (outHasReal) *outHasReal = NO;
+    return [NSImage imageWithSystemSymbolName:@"app.fill" accessibilityDescription:fallbackName];
+}
 
+- (void)sortItemsArray:(NSMutableArray<MenuBarItemModel *> *)results {
+    NSArray<NSString *> *order = [self.customOrder copy];
     [results sortUsingComparator:^NSComparisonResult(MenuBarItemModel *a, MenuBarItemModel *b) {
         if (a.isPinned != b.isPinned) return a.isPinned ? NSOrderedAscending : NSOrderedDescending;
-        NSUInteger idxA = [self.customOrder indexOfObject:a.stableKey];
-        NSUInteger idxB = [self.customOrder indexOfObject:b.stableKey];
+        NSUInteger idxA = [order indexOfObject:a.stableKey];
+        NSUInteger idxB = [order indexOfObject:b.stableKey];
         if (idxA != NSNotFound && idxB != NSNotFound && idxA != idxB) return (idxA < idxB) ? NSOrderedAscending : NSOrderedDescending;
         if (idxA != NSNotFound && idxB == NSNotFound) return NSOrderedAscending;
         if (idxA == NSNotFound && idxB != NSNotFound) return NSOrderedDescending;
         if (a.isOffscreen != b.isOffscreen) return a.isOffscreen ? NSOrderedAscending : NSOrderedDescending;
         return (a.frame.origin.x < b.frame.origin.x) ? NSOrderedAscending : NSOrderedDescending;
     }];
-
-    return results;
 }
 
-- (void)refreshItems {
-    self.items = [self scanMenuBarWindows];
+- (BOOL)itemsList:(NSArray<MenuBarItemModel *> *)a differsFrom:(NSArray<MenuBarItemModel *> *)b {
+    if (a.count != b.count) return YES;
+    for (NSUInteger i = 0; i < a.count; i++) {
+        MenuBarItemModel *x = a[i], *y = b[i];
+        if (![x.stableKey isEqualToString:y.stableKey]) return YES;
+        if (x.isOffscreen != y.isOffscreen) return YES;
+        if (x.isPinned != y.isPinned) return YES;
+        if (x.windowID != y.windowID) return YES;
+        if (fabs(x.frame.size.width - y.frame.size.width) > 4.0) return YES;
+    }
+    return NO;
+}
+
+- (void)refreshItemsAsyncWithFullProbe:(BOOL)forceFullProbe completion:(void (^ _Nullable)(void))completion {
+    if (self.isScanning) {
+        if (completion) {
+            self.pendingFollowUpScan = YES;
+            // Ensure caller isn't dropped when coalesced
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
+    self.isScanning = YES;
+
+    // Snapshot immutable state on main thread
+    pid_t myPID = [[NSProcessInfo processInfo] processIdentifier];
+    NSScreen *activeScreen = [self activeMenuBarScreen];
+    CGFloat screenMinX = activeScreen ? activeScreen.frame.origin.x : 0.0;
+    CGFloat screenMaxX = activeScreen ? NSMaxX(activeScreen.frame) : 1440.0;
+    NSRect auxLeft = activeScreen ? activeScreen.auxiliaryTopLeftArea : NSZeroRect;
+    NSRect auxRight = activeScreen ? activeScreen.auxiliaryTopRightArea : NSZeroRect;
+    BOOL hasAX = AXIsProcessTrusted();
+    BOOL doFullProbe = (forceFullProbe || !self.hasCompletedColdScan || self.knownMenuBarPIDs.count == 0);
+    NSSet<NSNumber *> *knownSnapshot = [self.knownMenuBarPIDs copy];
+    NSSet<NSString *> *ignoredSnapshot = [self.ignoredKeys copy];
+    NSSet<NSString *> *pinnedSnapshot = [self.pinnedKeys copy];
+    NSDictionary<NSString *, NSImage *> *iconCacheSnapshot = [self.iconCache copy];
+    BOOL preferColorful = self.preferColorfulAppIcons;
+
+    // Snapshot candidate running apps cleanly on main thread
+    NSArray<NSRunningApplication *> *rawApps = [[NSWorkspace sharedWorkspace] runningApplications];
+    NSMutableArray<NSRunningApplication *> *candidates = [NSMutableArray array];
+    for (NSRunningApplication *app in rawApps) {
+        if (!IsAppCandidateForMenuBar(app, myPID)) continue;
+        NSString *bid = app.bundleIdentifier ?: @"";
+        if (!doFullProbe && !IsSystemMenuHostBundleID(bid) && ![knownSnapshot containsObject:@(app.processIdentifier)]) {
+            continue;
+        }
+        [candidates addObject:app];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.scanQueue, ^{
+        // 1. CGWindow layer-25 collection off main thread
+        NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *cgSlots = [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *cgSlotOrder = [NSMutableArray array];
+        CFArrayRef windowList = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+        if (windowList) {
+            NSArray *windows = (__bridge_transfer NSArray *)windowList;
+            for (NSDictionary *info in windows) {
+                if ([info[(id)kCGWindowLayer] integerValue] != 25) continue;
+                if ([info[(id)kCGWindowOwnerPID] intValue] == myPID) continue;
+                NSDictionary *bd = info[(id)kCGWindowBounds];
+                CGRect r = CGRectZero;
+                if (!bd || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &r)) continue;
+                if (r.origin.y > 5.0 || r.size.width < 12.0 || r.size.width > 360.0 || r.size.height < 18.0 || r.size.height > 48.0) continue;
+                NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
+                if ([owner isEqualToString:@"Window Server"]) continue;
+
+                NSString *slotKey = [NSString stringWithFormat:@"%d_%d", (int)llround(r.origin.x), (int)llround(r.size.width)];
+                NSMutableArray *arr = cgSlots[slotKey];
+                if (!arr) { arr = [NSMutableArray array]; cgSlots[slotKey] = arr; [cgSlotOrder addObject:slotKey]; }
+                [arr addObject:info];
+            }
+        }
+
+        // 2. Parallel AXExtrasMenuBar probe with 120ms IPC timeout per app!
+        NSMutableArray<NSDictionary *> *rawAXEntries = [NSMutableArray array];
+        NSMutableSet<NSNumber *> *discoveredPIDs = [NSMutableSet set];
+
+        if (hasAX && candidates.count > 0) {
+            dispatch_queue_t parallelQ = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            NSObject *lock = [[NSObject alloc] init];
+
+            dispatch_apply(candidates.count, parallelQ, ^(size_t i) {
+                NSRunningApplication *app = candidates[i];
+                pid_t pid = app.processIdentifier;
+                NSString *bundleID = app.bundleIdentifier ?: @"";
+                NSString *localizedName = app.localizedName ?: bundleID;
+
+                AXUIElementRef axApp = AXUIElementCreateApplication(pid);
+                AXUIElementSetMessagingTimeout(axApp, 0.12f);
+                CFTypeRef extrasBar = NULL;
+                if (AXUIElementCopyAttributeValue(axApp, CFSTR("AXExtrasMenuBar"), &extrasBar) == kAXErrorSuccess && extrasBar) {
+                    CFTypeRef children = NULL;
+                    if (AXUIElementCopyAttributeValue((AXUIElementRef)extrasBar, kAXChildrenAttribute, &children) == kAXErrorSuccess && children) {
+                        NSArray *axItems = (__bridge_transfer NSArray *)children;
+                        if (axItems.count > 0) {
+                            NSMutableArray<NSDictionary *> *appEntries = [NSMutableArray arrayWithCapacity:axItems.count];
+                            for (NSUInteger idx = 0; idx < axItems.count; idx++) {
+                                AXUIElementRef axItem = (__bridge AXUIElementRef)axItems[idx];
+                                CGRect axFrame = CGRectZero;
+                                if (!AXCopyFrame(axItem, &axFrame)) continue;
+                                if (axFrame.size.width < 10.0 || axFrame.size.width > 360.0 || axFrame.size.height < 14.0 || axFrame.size.height > 52.0) continue;
+                                NSString *axTitle = AXCopyStringAttr(axItem, kAXTitleAttribute) ?: @"";
+                                NSString *axDesc  = AXCopyStringAttr(axItem, kAXDescriptionAttribute) ?: @"";
+                                NSString *axIdent = AXCopyStringAttr(axItem, CFSTR("AXIdentifier")) ?: @"";
+                                [appEntries addObject:@{
+                                    @"app": app,
+                                    @"pid": @(pid),
+                                    @"bundleID": bundleID,
+                                    @"ownerName": localizedName,
+                                    @"itemCount": @(axItems.count),
+                                    @"idx": @(idx),
+                                    @"frame": [NSValue valueWithRect:axFrame],
+                                    @"title": axTitle,
+                                    @"desc": axDesc,
+                                    @"ident": axIdent,
+                                    @"axElement": (__bridge id)axItem
+                                }];
+                            }
+                            if (appEntries.count > 0) {
+                                @synchronized(lock) {
+                                    [discoveredPIDs addObject:@(pid)];
+                                    [rawAXEntries addObjectsFromArray:appEntries];
+                                }
+                            }
+                        }
+                    }
+                    CFRelease(extrasBar);
+                }
+                CFRelease(axApp);
+            });
+        }
+
+        // Order third-party entries before ControlCenter/SystemUIServer for clean deduplication
+        [rawAXEntries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSString *ba = a[@"bundleID"], *bb = b[@"bundleID"];
+            BOOL aSys = ([ba isEqualToString:@"com.apple.controlcenter"] || [ba isEqualToString:@"com.apple.systemuiserver"]);
+            BOOL bSys = ([bb isEqualToString:@"com.apple.controlcenter"] || [bb isEqualToString:@"com.apple.systemuiserver"]);
+            if (aSys != bSys) return aSys ? NSOrderedDescending : NSOrderedAscending;
+            CGRect ra = [a[@"frame"] rectValue], rb = [b[@"frame"] rectValue];
+            return (ra.origin.x < rb.origin.x) ? NSOrderedAscending : NSOrderedDescending;
+        }];
+
+        // Notch occlusion check helper
+        BOOL (^inNotch)(CGRect) = ^BOOL(CGRect b) {
+            if (NSIsEmptyRect(auxLeft) || NSIsEmptyRect(auxRight)) return NO;
+            CGFloat nMin = NSMaxX(auxLeft), nMax = NSMinX(auxRight);
+            return (nMax > nMin) && (CGRectGetMaxX(b) > nMin + 1.0 && CGRectGetMinX(b) < nMax - 1.0);
+        };
+
+        // Hop back to main thread for fast icon cache lookup & UI model assembly
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+
+            if (hasAX) {
+                if (doFullProbe) {
+                    [strongSelf.knownMenuBarPIDs removeAllObjects];
+                    strongSelf.hasCompletedColdScan = YES;
+                }
+                [strongSelf.knownMenuBarPIDs unionSet:discoveredPIDs];
+            }
+
+            NSMutableArray<MenuBarItemModel *> *results = [NSMutableArray array];
+            NSMutableSet<NSString *> *claimedSlots = [NSMutableSet set];
+            NSMutableSet<NSString *> *seenStableKeys = [NSMutableSet set];
+            NSMutableArray<NSValue *> *claimedAXRects = [NSMutableArray array];
+            BOOL axScannedAny = NO;
+
+            for (NSDictionary *entry in rawAXEntries) {
+                CGRect axFrame = [entry[@"frame"] rectValue];
+                NSString *bundleID = entry[@"bundleID"];
+                NSString *ownerName = entry[@"ownerName"];
+                NSString *axTitle = entry[@"title"];
+                NSString *axDesc = entry[@"desc"];
+                NSString *axIdent = entry[@"ident"];
+                NSUInteger idx = [entry[@"idx"] unsignedIntegerValue];
+                NSUInteger itemCount = [entry[@"itemCount"] unsignedIntegerValue];
+                pid_t pid = [entry[@"pid"] intValue];
+                NSRunningApplication *app = entry[@"app"];
+
+                if ([axIdent hasPrefix:@"com.menucenter."] ||
+                    [axIdent isEqualToString:@"Clock"] || [axDesc isEqualToString:@"时钟"] || [axDesc isEqualToString:@"Clock"] ||
+                    [axIdent hasPrefix:@"BentoBox"] || [axDesc isEqualToString:@"控制中心"] || [axDesc isEqualToString:@"Control Center"]) {
+                    continue;
+                }
+                if (axFrame.origin.x > screenMaxX - 175.0 && axFrame.size.width > 130.0) continue;
+
+                BOOL hasValidX = (fabs(axFrame.origin.x) > 0.5);
+                if (hasValidX) {
+                    BOOL overlapsExisting = NO;
+                    for (NSValue *rv in claimedAXRects) {
+                        CGRect er = [rv rectValue];
+                        if (fabs(er.origin.x - axFrame.origin.x) <= 5.0 && fabs(er.size.width - axFrame.size.width) <= 5.0) {
+                            overlapsExisting = YES; break;
+                        }
+                    }
+                    if (overlapsExisting) continue;
+                    [claimedAXRects addObject:[NSValue valueWithRect:axFrame]];
+                }
+
+                NSString *matchedSlot = nil;
+                CGWindowID matchedWID = 0;
+                BOOL matchedOnScr = NO;
+                for (NSString *sk in cgSlotOrder) {
+                    NSArray<NSDictionary *> *grp = cgSlots[sk];
+                    CGRect cgR = CGRectZero;
+                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)grp.firstObject[(id)kCGWindowBounds], &cgR);
+                    if (fabs(cgR.origin.x - axFrame.origin.x) <= 6.0 && fabs(cgR.size.width - axFrame.size.width) <= 6.0) {
+                        matchedSlot = sk;
+                        for (NSDictionary *w in grp) {
+                            NSString *wn = w[(id)kCGWindowName] ?: @"";
+                            BOOL isProxy = LooksLikeBundleID(wn) && ![wn hasSuffix:@".statusItem"] && ![wn hasPrefix:@"com.apple.menuextra."];
+                            if (!isProxy) {
+                                matchedWID = (CGWindowID)[w[(id)kCGWindowNumber] unsignedIntValue];
+                                matchedOnScr = [w[(id)kCGWindowIsOnscreen] boolValue];
+                                break;
+                            }
+                        }
+                        if (matchedWID == 0) {
+                            matchedWID = (CGWindowID)[grp.firstObject[(id)kCGWindowNumber] unsignedIntValue];
+                            matchedOnScr = [grp.firstObject[(id)kCGWindowIsOnscreen] boolValue];
+                        }
+                        break;
+                    }
+                }
+                if (matchedSlot) {
+                    if ([claimedSlots containsObject:matchedSlot]) continue;
+                    [claimedSlots addObject:matchedSlot];
+                }
+
+                axScannedAny = YES;
+
+                BOOL isSystemHost = ([bundleID isEqualToString:@"com.apple.controlcenter"] || [bundleID isEqualToString:@"com.apple.systemuiserver"]);
+                NSString *stableKey = nil;
+                if (isSystemHost) {
+                    NSString *subKey = axIdent.length > 0 ? axIdent : (axDesc.length > 0 ? axDesc : (axTitle.length > 0 ? axTitle : [NSString stringWithFormat:@"%lu", (unsigned long)idx]));
+                    stableKey = [NSString stringWithFormat:@"%@::%@", bundleID, subKey];
+                } else if (bundleID.length > 0) {
+                    stableKey = (itemCount > 1) ? [NSString stringWithFormat:@"%@#%lu", bundleID, (unsigned long)idx] : bundleID;
+                } else {
+                    stableKey = [NSString stringWithFormat:@"pid%d#%lu", pid, (unsigned long)idx];
+                }
+
+                if ([ignoredSnapshot containsObject:stableKey] || [seenStableKeys containsObject:stableKey]) continue;
+                [seenStableKeys addObject:stableKey];
+
+                MenuBarItemModel *model = [[MenuBarItemModel alloc] init];
+                model.windowID = matchedWID;
+                model.ownerPID = pid;
+                model.ownerName = ownerName;
+                model.bundleID = bundleID;
+                model.stableKey = stableKey;
+                model.frame = axFrame;
+                model.isOnScreen = (matchedOnScr && !inNotch(axFrame) && axFrame.origin.x >= screenMinX && CGRectGetMaxX(axFrame) <= screenMaxX);
+                model.isOffscreen = !model.isOnScreen;
+                model.isPinned = [pinnedSnapshot containsObject:stableKey];
+                model.axElement = entry[@"axElement"];
+
+                if (isSystemHost) {
+                    model.displayName = axDesc.length > 0 ? axDesc : (axTitle.length > 0 ? axTitle : (axIdent.length > 0 ? axIdent : ownerName));
+                    if ([axIdent containsString:@"WiFi"] || [axDesc containsString:@"Wi-Fi"] || [axDesc containsString:@"无线"]) {
+                        model.iconImage = [NSImage imageWithSystemSymbolName:@"wifi" accessibilityDescription:@"Wi-Fi"];
+                    } else if ([axIdent containsString:@"Battery"] || [axDesc containsString:@"电池"] || [axDesc containsString:@"Battery"]) {
+                        model.iconImage = [NSImage imageWithSystemSymbolName:@"battery.100" accessibilityDescription:@"Battery"];
+                    } else if ([axIdent containsString:@"vpn"] || [axDesc containsString:@"VPN"]) {
+                        model.iconImage = [NSImage imageWithSystemSymbolName:@"network.badge.shield.half.filled" accessibilityDescription:@"VPN"];
+                    } else {
+                        model.iconImage = [NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:model.displayName];
+                    }
+                    model.iconImage.template = YES;
+                } else if ([bundleID isEqualToString:@"com.apple.TextInputMenuAgent"]) {
+                    model.displayName = L(@"输入法", @"Input Source");
+                    model.iconImage = [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:@"Input"];
+                    model.iconImage.template = YES;
+                } else {
+                    model.displayName = ownerName.length > 0 ? ownerName : (axDesc.length > 0 ? axDesc : bundleID);
+                    BOOL hasReal = NO;
+                    model.iconImage = [strongSelf cachedAppIconForBundleID:bundleID app:app fallbackName:model.displayName hasRealIcon:&hasReal];
+                    model.hasRealAppIcon = hasReal;
+                }
+
+                BOOL keepColorful = (preferColorful && model.hasRealAppIcon && axFrame.size.width <= 58.0);
+                if (!keepColorful) {
+                    NSImage *cached = iconCacheSnapshot[model.stableKey];
+                    if (cached) { model.iconImage = cached; model.isLiveCaptured = YES; }
+                }
+                [results addObject:model];
+            }
+
+            // Hybrid CGWindow fallback
+            for (NSString *slotKey in cgSlotOrder) {
+                if ([claimedSlots containsObject:slotKey]) continue;
+                NSArray<NSDictionary *> *group = cgSlots[slotKey];
+                if (group.count == 0) continue;
+
+                BOOL skipSlot = NO;
+                NSDictionary *visualWin = nil;
+                NSString *detectedBundleID = nil;
+                NSString *specificName = nil;
+                for (NSDictionary *info in group) {
+                    NSString *name = info[(id)kCGWindowName] ?: @"";
+                    if ([name hasPrefix:@"com.menucenter."] || [name isEqualToString:@"Clock"] || [name hasPrefix:@"BentoBox"]) {
+                        skipSlot = YES; break;
+                    }
+                    if (LooksLikeBundleID(name)) {
+                        if (!detectedBundleID || name.length < detectedBundleID.length) detectedBundleID = name;
+                    } else if (name.length > 0 && ![name hasPrefix:@"Item-"]) {
+                        specificName = name;
+                    }
+                    BOOL isProxy = LooksLikeBundleID(name) && ![name hasSuffix:@".statusItem"] && ![name hasPrefix:@"com.apple.menuextra."];
+                    if (!isProxy && (!visualWin || [info[(id)kCGWindowIsOnscreen] boolValue])) visualWin = info;
+                }
+                if (skipSlot) continue;
+                if (axScannedAny && !detectedBundleID && !specificName) continue;
+
+                NSDictionary *chosen = visualWin ?: group.firstObject;
+                CGRect bounds = CGRectZero;
+                CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)chosen[(id)kCGWindowBounds], &bounds);
+                if (bounds.origin.x > screenMaxX - 175.0 && bounds.size.width > 130.0) continue;
+
+                if (axScannedAny) {
+                    BOOL nearAX = NO;
+                    for (NSValue *rv in claimedAXRects) {
+                        CGRect er = [rv rectValue];
+                        if (fabs(er.origin.x - bounds.origin.x) <= 10.0 && fabs(er.size.width - bounds.size.width) <= 6.0) {
+                            nearAX = YES; break;
+                        }
+                    }
+                    if (nearAX) continue;
+                }
+
+                CGWindowID wid = (CGWindowID)[chosen[(id)kCGWindowNumber] unsignedIntValue];
+                NSString *stableKey = detectedBundleID ?: (specificName ?: [NSString stringWithFormat:@"wid-%u", wid]);
+                if ([ignoredSnapshot containsObject:stableKey] || [seenStableKeys containsObject:stableKey]) continue;
+                [seenStableKeys addObject:stableKey];
+
+                MenuBarItemModel *model = [[MenuBarItemModel alloc] init];
+                model.windowID = wid;
+                model.ownerPID = (pid_t)[chosen[(id)kCGWindowOwnerPID] intValue];
+                model.ownerName = chosen[(id)kCGWindowOwnerName] ?: @"App";
+                model.bundleID = detectedBundleID;
+                model.stableKey = stableKey;
+                model.frame = bounds;
+                BOOL cgOnScr = [chosen[(id)kCGWindowIsOnscreen] boolValue];
+                model.isOnScreen = (cgOnScr && !inNotch(bounds) && bounds.origin.x >= screenMinX && CGRectGetMaxX(bounds) <= screenMaxX);
+                model.isOffscreen = !model.isOnScreen;
+                model.isPinned = [pinnedSnapshot containsObject:stableKey];
+
+                if (detectedBundleID.length > 0) {
+                    BOOL hasReal = NO;
+                    NSURL *appURL = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:detectedBundleID];
+                    if (appURL) {
+                        NSString *appName = [[NSFileManager defaultManager] displayNameAtPath:appURL.path];
+                        if ([appName hasSuffix:@".app"]) appName = [appName substringToIndex:appName.length - 4];
+                        model.displayName = appName ?: detectedBundleID;
+                    }
+                    model.iconImage = [strongSelf cachedAppIconForBundleID:detectedBundleID app:nil fallbackName:(model.displayName ?: detectedBundleID) hasRealIcon:&hasReal];
+                    model.hasRealAppIcon = hasReal;
+                }
+                if (!model.displayName) model.displayName = specificName ?: model.ownerName;
+                if (!model.iconImage) {
+                    model.iconImage = [NSImage imageWithSystemSymbolName:@"menubar.rectangle" accessibilityDescription:model.displayName];
+                    model.iconImage.template = YES;
+                }
+                BOOL keepColorful = (preferColorful && model.hasRealAppIcon && bounds.size.width <= 58.0);
+                if (!keepColorful) {
+                    NSImage *cached = iconCacheSnapshot[model.stableKey];
+                    if (cached) { model.iconImage = cached; model.isLiveCaptured = YES; }
+                }
+                [results addObject:model];
+            }
+
+            [strongSelf sortItemsArray:results];
+            strongSelf.items = results;
+            strongSelf.isScanning = NO;
+
+            if (completion) completion();
+
+            if (strongSelf.pendingFollowUpScan) {
+                strongSelf.pendingFollowUpScan = NO;
+                [strongSelf refreshItemsAsyncWithFullProbe:NO completion:nil];
+            }
+        });
+    });
 }
 
 // MARK: - Panel Shell & Lifecycle (Persistent Search Field!)
@@ -1121,9 +1318,13 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     togglePill.onClick = ^{
         weakSelf.isHidingEnabled = !weakSelf.isHidingEnabled;
         [weakSelf updateSpacerLength];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [weakSelf refreshItems];
-            [weakSelf layoutPanelAndRebuildGridWithWidth:width resetScroll:NO];
+        [weakSelf layoutPanelAndRebuildGridWithWidth:width resetScroll:NO];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf refreshItemsAsyncWithFullProbe:NO completion:^{
+                if (weakSelf.panel && weakSelf.panel.isVisible && !weakSelf.isDraggingAnyTile) {
+                    [weakSelf layoutPanelAndRebuildGridWithWidth:width resetScroll:NO];
+                }
+            }];
         });
     };
     NSView *badge = [[NSView alloc] initWithFrame:NSMakeRect(9, 9, 32, 32)];
@@ -1375,11 +1576,14 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     // Position persistent shell elements top-down (keeps top edge pinned!)
     NSRect prevFrame = self.panel.frame;
     CGFloat topY = NSMaxY(prevFrame);
+    NSRect targetFrame = self.panel.isVisible ? NSMakeRect(prevFrame.origin.x, topY - totalH, width, totalH) : NSMakeRect(prevFrame.origin.x, prevFrame.origin.y, width, totalH);
     self.panelRootView.frame = NSMakeRect(0, 0, width, totalH);
-    if (self.panel.isVisible) {
-        [self.panel setFrame:NSMakeRect(prevFrame.origin.x, topY - totalH, width, totalH) display:YES];
-    } else {
-        [self.panel setContentSize:NSMakeSize(width, totalH)];
+    if (!NSEqualSizes(prevFrame.size, targetFrame.size)) {
+        if (self.panel.isVisible) {
+            [self.panel setFrame:targetFrame display:YES];
+        } else {
+            [self.panel setContentSize:NSMakeSize(width, totalH)];
+        }
     }
 
     CGFloat y = totalH - pad;
@@ -1441,6 +1645,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
                 AppDelegate *strongSelf = weakSelf;
                 GlassPillButton *strongTile = weakTile;
                 if (!strongSelf || !strongTile) return;
+                strongSelf.isDraggingAnyTile = YES;
                 NSUInteger curIdx = [strongSelf.liveTiles indexOfObject:strongTile];
                 if (curIdx == NSNotFound) return;
                 NSUInteger targetIdx = curIdx;
@@ -1463,6 +1668,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
                 AppDelegate *strongSelf = weakSelf;
                 GlassPillButton *strongTile = weakTile;
                 if (!strongSelf) return;
+                strongSelf.isDraggingAnyTile = NO;
                 NSUInteger finalIdx = strongTile ? [strongSelf.liveTiles indexOfObject:strongTile] : NSNotFound;
                 [strongSelf commitLiveOrderDraggedItem:item finalIndex:finalIdx];
             };
@@ -1522,20 +1728,25 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 
 - (void)closePanel {
     if (self.globalClickMonitor) { [NSEvent removeMonitor:self.globalClickMonitor]; self.globalClickMonitor = nil; }
+    self.isDraggingAnyTile = NO;
     if (!self.panel || !self.panel.isVisible) return;
+    NSUInteger token = ++self.panelAnimToken;
     __weak typeof(self) weakSelf = self;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
         ctx.duration = 0.11;
         weakSelf.panel.animator.alphaValue = 0.0;
     } completionHandler:^{
-        [weakSelf.panel orderOut:nil];
-        weakSelf.panel.alphaValue = 1.0;
-        [weakSelf clearGridTiles];
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.panelAnimToken != token) return; // Cancelled by rapid reopen!
+        [strongSelf.panel orderOut:nil];
+        strongSelf.panel.alphaValue = 1.0;
+        [strongSelf clearGridTiles];
     }];
 }
 
 - (void)openPanel {
-    [self refreshItems];
+    // 1. Open IMMEDIATELY in <5ms from cached items (zero main-thread AX / CGWindow blocking!)
+    self.panelAnimToken++;
     BOOL wasVisible = (self.panel && self.panel.isVisible);
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:!wasVisible];
     if (!wasVisible) {
@@ -1552,26 +1763,42 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
         [self.panel makeKeyAndOrderFront:nil];
     }
 
-    // Only capture uncached on-screen items that actually need live capture
-    NSMutableArray<MenuBarItemModel *> *missingOnScreen = [NSMutableArray array];
-    for (MenuBarItemModel *m in [self itemsNeedingLiveCaptureFrom:self.items]) {
-        if (!self.iconCache[m.stableKey] && m.isOnScreen) [missingOnScreen addObject:m];
-    }
-    if (missingOnScreen.count > 0) {
-        __weak typeof(self) weakSelf = self;
-        [self captureIconsWithScreenCaptureKitForItems:missingOnScreen completion:^{
-            if (weakSelf.panel && weakSelf.panel.isVisible) {
-                [weakSelf refreshItems];
-                [weakSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
-            }
-        }];
-    }
-
     if (self.globalClickMonitor) [NSEvent removeMonitor:self.globalClickMonitor];
     __weak typeof(self) weakSelf = self;
     self.globalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
                                                                      handler:^(NSEvent * __unused event) {
         [weakSelf closePanel];
+    }];
+
+    // 2. Refresh in background & seamlessly update ONLY if anything actually changed
+    NSArray<MenuBarItemModel *> *previousItems = [self.items copy];
+    [self refreshItemsAsyncWithFullProbe:(self.items.count == 0) completion:^{
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.panel || !strongSelf.panel.isVisible || strongSelf.isDraggingAnyTile) return;
+        if ([strongSelf itemsList:strongSelf.items differsFrom:previousItems]) {
+            [strongSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        }
+        NSMutableArray<MenuBarItemModel *> *missingOnScreen = [NSMutableArray array];
+        for (MenuBarItemModel *m in [strongSelf itemsNeedingLiveCaptureFrom:strongSelf.items]) {
+            if (!strongSelf.iconCache[m.stableKey] && m.isOnScreen) [missingOnScreen addObject:m];
+        }
+        if (missingOnScreen.count > 0) {
+            [strongSelf captureIconsWithScreenCaptureKitForItems:missingOnScreen completion:^{
+                AppDelegate *s2 = weakSelf;
+                if (!s2 || !s2.panel || !s2.panel.isVisible || s2.isDraggingAnyTile) return;
+                for (MenuBarItemModel *m in s2.items) {
+                    if (!m.isLiveCaptured) {
+                        NSImage *cached = s2.iconCache[m.stableKey];
+                        BOOL keepColorful = (s2.preferColorfulAppIcons && m.hasRealAppIcon && m.frame.size.width <= 58.0);
+                        if (cached && !keepColorful) {
+                            m.iconImage = cached;
+                            m.isLiveCaptured = YES;
+                        }
+                    }
+                }
+                [s2 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+            }];
+        }
     }];
 }
 
@@ -1660,7 +1887,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     [[NSUserDefaults standardUserDefaults] setObject:self.customOrder forKey:kCustomOrderKey];
 
     if (changedPin) {
-        [self refreshItems];
+        NSMutableArray<MenuBarItemModel *> *sorted = [self.items mutableCopy];
+        [self sortItemsArray:sorted];
+        self.items = sorted;
         [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
     } else if (finalIdx != NSNotFound && finalIdx < self.liveTiles.count && finalIdx < self.liveRects.count) {
         GlassPillButton *tile = self.liveTiles[finalIdx];
@@ -1703,10 +1932,17 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 - (void)menuTogglePin:(NSMenuItem *)sender {
     MenuBarItemModel *item = sender.representedObject;
     if (!item) return;
-    if ([self.pinnedKeys containsObject:item.stableKey]) [self.pinnedKeys removeObject:item.stableKey];
-    else [self.pinnedKeys addObject:item.stableKey];
+    if ([self.pinnedKeys containsObject:item.stableKey]) {
+        [self.pinnedKeys removeObject:item.stableKey];
+        item.isPinned = NO;
+    } else {
+        [self.pinnedKeys addObject:item.stableKey];
+        item.isPinned = YES;
+    }
     [[NSUserDefaults standardUserDefaults] setObject:self.pinnedKeys.allObjects forKey:kPinnedItemsKey];
-    [self refreshItems];
+    NSMutableArray<MenuBarItemModel *> *sorted = [self.items mutableCopy];
+    [self sortItemsArray:sorted];
+    self.items = sorted;
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
 }
 
@@ -1732,7 +1968,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     if (!item) return;
     [self.ignoredKeys addObject:item.stableKey];
     [[NSUserDefaults standardUserDefaults] setObject:self.ignoredKeys.allObjects forKey:kIgnoredItemsKey];
-    [self refreshItems];
+    NSMutableArray<MenuBarItemModel *> *filtered = [self.items mutableCopy];
+    [filtered removeObject:item];
+    self.items = filtered;
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
 }
 
@@ -1795,15 +2033,19 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
 - (void)resetCustomOrder {
     [self.customOrder removeAllObjects];
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kCustomOrderKey];
-    [self refreshItems];
+    NSMutableArray<MenuBarItemModel *> *sorted = [self.items mutableCopy];
+    [self sortItemsArray:sorted];
+    self.items = sorted;
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:YES];
 }
 
 - (void)restoreIgnoredItems {
     [self.ignoredKeys removeAllObjects];
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kIgnoredItemsKey];
-    [self refreshItems];
-    [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+    __weak typeof(self) weakSelf = self;
+    [self refreshItemsAsyncWithFullProbe:NO completion:^{
+        [weakSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+    }];
 }
 
 - (void)checkForUpdates {
@@ -1921,7 +2163,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     BOOL hasAX = AXIsProcessTrusted();
 
     if (item.isOnScreen && item.frame.origin.x >= 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             [self performClickAtRect:item.frame rightClick:isRight restoreCursor:YES];
         });
         return;
@@ -1933,35 +2175,43 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
         [self updateSpacerLength];
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<MenuBarItemModel *> *latest = [self scanMenuBarWindows];
-        MenuBarItemModel *target = item;
-        for (MenuBarItemModel *m in latest) {
-            if ([m.stableKey isEqualToString:item.stableKey] || (item.windowID > 0 && m.windowID == item.windowID)) {
-                target = m;
-                break;
-            }
-        }
-
-        if (target.isOnScreen && target.frame.origin.x >= 0) {
-            [self performClickAtRect:target.frame rightClick:isRight restoreCursor:YES];
-            if (wasHiding) [self scheduleSmartRehide];
-        } else {
-            BOOL axSucceeded = NO;
-            if (hasAX && target.axElement) {
-                AXUIElementRef el = (__bridge AXUIElementRef)target.axElement;
-                CFStringRef action = isRight ? kAXShowMenuAction : kAXPressAction;
-                AXError err = AXUIElementPerformAction(el, action);
-                if (err != kAXErrorSuccess && isRight) {
-                    err = AXUIElementPerformAction(el, kAXPressAction);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf refreshItemsAsyncWithFullProbe:NO completion:^{
+            AppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            MenuBarItemModel *target = item;
+            for (MenuBarItemModel *m in strongSelf.items) {
+                if ([m.stableKey isEqualToString:item.stableKey] || (item.windowID > 0 && m.windowID == item.windowID)) {
+                    target = m;
+                    break;
                 }
-                axSucceeded = (err == kAXErrorSuccess);
             }
-            if (!axSucceeded) {
-                [self activateOwningApp:target];
+
+            if (target.isOnScreen && target.frame.origin.x >= 0) {
+                CGRect clickRect = target.frame;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    [strongSelf performClickAtRect:clickRect rightClick:isRight restoreCursor:YES];
+                });
+                if (wasHiding) [strongSelf scheduleSmartRehide];
+            } else {
+                BOOL axSucceeded = NO;
+                if (hasAX && target.axElement) {
+                    AXUIElementRef el = (__bridge AXUIElementRef)target.axElement;
+                    AXUIElementSetMessagingTimeout(el, 0.20f);
+                    CFStringRef action = isRight ? kAXShowMenuAction : kAXPressAction;
+                    AXError err = AXUIElementPerformAction(el, action);
+                    if (err != kAXErrorSuccess && isRight) {
+                        err = AXUIElementPerformAction(el, kAXPressAction);
+                    }
+                    axSucceeded = (err == kAXErrorSuccess);
+                }
+                if (!axSucceeded) {
+                    [strongSelf activateOwningApp:target];
+                }
+                if (wasHiding) [strongSelf scheduleSmartRehide];
             }
-            if (wasHiding) [self scheduleSmartRehide];
-        }
+        }];
     });
 }
 
@@ -1970,7 +2220,6 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     [self cancelPendingRehide];
 
     if (!AXIsProcessTrusted()) {
-        // Guide user via panel banner instead of silently failing or spamming modal prompt
         [self openPanel];
         return;
     }
@@ -1978,37 +2227,41 @@ static OSStatus HotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef
     BOOL restoreHiding = self.isHidingEnabled;
     if (restoreHiding) self.spacerItem.length = 18.0;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.24 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSArray<MenuBarItemModel *> *latest = [self scanMenuBarWindows];
-        CGRect fromRect = item.frame;
-        for (MenuBarItemModel *m in latest) {
-            if ([m.stableKey isEqualToString:item.stableKey] || (item.windowID > 0 && m.windowID == item.windowID)) {
-                fromRect = m.frame; break;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf refreshItemsAsyncWithFullProbe:NO completion:^{
+            AppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            CGRect fromRect = item.frame;
+            for (MenuBarItemModel *m in strongSelf.items) {
+                if ([m.stableKey isEqualToString:item.stableKey] || (item.windowID > 0 && m.windowID == item.windowID)) {
+                    fromRect = m.frame; break;
+                }
             }
-        }
-        NSWindow *spacerWin = self.spacerItem.button.window;
-        NSWindow *triggerWin = self.triggerItem.button.window;
-        if (spacerWin && triggerWin) {
-            NSRect spacerFrame = spacerWin.frame;
-            NSRect triggerFrame = triggerWin.frame;
-            CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
-            CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
-            CGFloat targetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
-            CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
-            CGPoint toPt = CGPointMake(targetX, spacerMidY);
+            NSWindow *spacerWin = strongSelf.spacerItem.button.window;
+            NSWindow *triggerWin = strongSelf.triggerItem.button.window;
+            if (spacerWin && triggerWin) {
+                NSRect spacerFrame = spacerWin.frame;
+                NSRect triggerFrame = triggerWin.frame;
+                CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
+                CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
+                CGFloat targetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
+                CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
+                CGPoint toPt = CGPointMake(targetX, spacerMidY);
 
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                [self performCommandDragFrom:fromPt to:toPt];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (restoreHiding) self.spacerItem.length = [self computedHideSpacerLength];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        [self openPanel];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    [strongSelf performCommandDragFrom:fromPt to:toPt];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (restoreHiding) strongSelf.spacerItem.length = [strongSelf computedHideSpacerLength];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            [strongSelf openPanel];
+                        });
                     });
                 });
-            });
-            return;
-        }
-        if (restoreHiding) self.spacerItem.length = [self computedHideSpacerLength];
+                return;
+            }
+            if (restoreHiding) strongSelf.spacerItem.length = [strongSelf computedHideSpacerLength];
+        }];
     });
 }
 
