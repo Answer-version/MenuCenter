@@ -27,10 +27,10 @@ jobs:
 
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            VERSION="2.2.0"
+            VERSION="2.6.0"
           fi
 
-          FLAGS="-O2 -fobjc-arc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
+          FLAGS="-O2 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
 
           clang -target arm64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-arm64
           clang -target x86_64-apple-macos14.0 $FLAGS MenuCenter.m -o dist/MenuCenter-x86_64

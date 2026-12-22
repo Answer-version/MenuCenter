@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_DIR="/Applications/MenuCenter.app"
 SIGN_ID="MenuCenter Local Signer"
+VERSION="2.6.0"
 
 pkill -x MenuCenter 2>/dev/null || true
 
@@ -12,7 +13,7 @@ if [ -f "AppIcon.icns" ]; then
   cp "AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
-clang -O2 -fobjc-arc \
+clang -O2 -Wall -Wextra -Werror -fobjc-arc \
   -framework AppKit \
   -framework ApplicationServices \
   -framework Carbon \
@@ -23,7 +24,7 @@ clang -O2 -fobjc-arc \
   MenuCenter.m \
   -o "$APP_DIR/Contents/MacOS/MenuCenter"
 
-cat << 'EOF' > "$APP_DIR/Contents/Info.plist"
+cat << EOF > "$APP_DIR/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -39,11 +40,13 @@ cat << 'EOF' > "$APP_DIR/Contents/Info.plist"
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleVersion</key>
-    <string>2.5.1</string>
+    <string>${VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.5.1</string>
+    <string>${VERSION}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -54,14 +57,16 @@ cat << 'EOF' > "$APP_DIR/Contents/Info.plist"
 </plist>
 EOF
 
-if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_ID" || \
-   codesign --force --deep --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null; then
+plutil -lint "$APP_DIR/Contents/Info.plist"
+
+if codesign --force --deep --sign "$SIGN_ID" "$APP_DIR" 2>/dev/null; then
   echo "Signed with: $SIGN_ID"
 else
   codesign --force --deep --sign - "$APP_DIR"
   echo "Signed with: ad-hoc (-)"
 fi
 
+codesign --verify --deep --strict "$APP_DIR"
 touch "$APP_DIR"
 open "$APP_DIR"
-echo "Installed and launched: $APP_DIR"
+echo "Installed and launched: $APP_DIR (v${VERSION})"
