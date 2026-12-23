@@ -15,7 +15,9 @@ void MCSortItems(NSMutableArray<MCMenuBarItem *> *items, NSArray<NSString *> *cu
         if (idxA != NSNotFound && idxB == NSNotFound) return NSOrderedAscending;
         if (idxA == NSNotFound && idxB != NSNotFound) return NSOrderedDescending;
         if (a.isOffscreen != b.isOffscreen) return a.isOffscreen ? NSOrderedAscending : NSOrderedDescending;
-        return (a.frame.origin.x < b.frame.origin.x) ? NSOrderedAscending : NSOrderedDescending;
+        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
+        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
+        return [a.stableKey compare:b.stableKey];
     }];
 }
 

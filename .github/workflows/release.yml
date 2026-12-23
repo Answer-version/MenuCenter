@@ -33,12 +33,13 @@ jobs:
             VERSION="$(tr -d '[:space:]' < VERSION)"
           fi
 
-          FLAGS="-O2 -Wall -Wextra -Werror -fobjc-arc -Isrc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement"
+          FLAGS=(-O2 -Wall -Wextra -Werror -fobjc-arc -Isrc -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework QuartzCore -framework ScreenCaptureKit -framework ServiceManagement)
 
-          clang -target arm64-apple-macos14.0 $FLAGS src/*.m -o dist/MenuCenter-arm64
-          clang -target x86_64-apple-macos14.0 $FLAGS src/*.m -o dist/MenuCenter-x86_64
+          clang -target arm64-apple-macos14.0 "${FLAGS[@]}" src/*.m -o dist/MenuCenter-arm64
+          clang -target x86_64-apple-macos14.0 "${FLAGS[@]}" src/*.m -o dist/MenuCenter-x86_64
           lipo -create dist/MenuCenter-arm64 dist/MenuCenter-x86_64 -output "$APP_DIR/Contents/MacOS/MenuCenter"
           rm -f dist/MenuCenter-arm64 dist/MenuCenter-x86_64
+          lipo -info "$APP_DIR/Contents/MacOS/MenuCenter"
           file "$APP_DIR/Contents/MacOS/MenuCenter"
 
           cat << EOF > "$APP_DIR/Contents/Info.plist"

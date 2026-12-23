@@ -1,5 +1,6 @@
 #import "MCTriggerEngine.h"
 #import <CoreGraphics/CoreGraphics.h>
+#import "MCCommon.h"
 
 @interface MCTriggerEngine ()
 @property (nonatomic, strong, nullable) id rehideClickMonitor;
@@ -11,7 +12,7 @@
 
 - (BOOL)activateOwningApp:(MCMenuBarItem *)item {
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:item.ownerPID];
-    if (app && ![app.bundleIdentifier isEqualToString:@"com.apple.controlcenter"]) {
+    if (app && !MCIsSystemMenuHostBundleID(app.bundleIdentifier ?: @"")) {
         if (app.bundleURL) {
             NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
             cfg.activates = YES;
@@ -19,7 +20,7 @@
         }
         return [app activateWithOptions:0];
     }
-    if (item.bundleID.length > 0 && ![item.bundleID isEqualToString:@"com.apple.controlcenter"]) {
+    if (item.bundleID.length > 0 && !MCIsSystemMenuHostBundleID(item.bundleID)) {
         NSURL *url = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:item.bundleID];
         if (url) {
             NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
@@ -51,16 +52,22 @@
     CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, btn);
     CGEventRef down = CGEventCreateMouseEvent(source, downType, pt, btn);
     CGEventRef up = CGEventCreateMouseEvent(source, upType, pt, btn);
-    CGEventPost(kCGHIDEventTap, move); usleep(20000);
-    CGEventPost(kCGHIDEventTap, down); usleep(30000);
-    CGEventPost(kCGHIDEventTap, up);
-    CFRelease(move); CFRelease(down); CFRelease(up);
+    if (move && down && up) {
+        CGEventPost(kCGHIDEventTap, move); usleep(20000);
+        CGEventPost(kCGHIDEventTap, down); usleep(30000);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+    if (move) CFRelease(move);
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
 
     if (restoreCursor) {
         usleep(40000);
         CGEventRef restore = CGEventCreateMouseEvent(source, kCGEventMouseMoved, originalPos, kCGMouseButtonLeft);
-        CGEventPost(kCGHIDEventTap, restore);
-        CFRelease(restore);
+        if (restore) {
+            CGEventPost(kCGHIDEventTap, restore);
+            CFRelease(restore);
+        }
     }
     CFRelease(source);
 }
@@ -73,26 +80,32 @@
     if (origEvt) CFRelease(origEvt);
 
     CGEventRef moveStart = CGEventCreateMouseEvent(source, kCGEventMouseMoved, fromPt, kCGMouseButtonLeft);
-    CGEventPost(kCGHIDEventTap, moveStart); CFRelease(moveStart); usleep(25000);
+    if (moveStart) { CGEventPost(kCGHIDEventTap, moveStart); CFRelease(moveStart); }
+    usleep(25000);
     CGEventRef cmdDown = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, true);
-    CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, cmdDown); CFRelease(cmdDown); usleep(30000);
+    if (cmdDown) { CGEventSetFlags(cmdDown, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, cmdDown); CFRelease(cmdDown); }
+    usleep(30000);
     CGEventRef down = CGEventCreateMouseEvent(source, kCGEventLeftMouseDown, fromPt, kCGMouseButtonLeft);
-    CGEventSetFlags(down, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, down); CFRelease(down); usleep(45000);
+    if (down) { CGEventSetFlags(down, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, down); CFRelease(down); }
+    usleep(45000);
     int steps = 16;
     for (int i = 1; i <= steps; i++) {
         CGFloat t = (CGFloat)i / (CGFloat)steps;
         CGPoint cur = CGPointMake(fromPt.x + (toPt.x - fromPt.x) * t, fromPt.y + (toPt.y - fromPt.y) * t);
         CGEventRef drag = CGEventCreateMouseEvent(source, kCGEventLeftMouseDragged, cur, kCGMouseButtonLeft);
-        CGEventSetFlags(drag, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, drag); CFRelease(drag); usleep(14000);
+        if (drag) { CGEventSetFlags(drag, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, drag); CFRelease(drag); }
+        usleep(14000);
     }
     usleep(80000);
     CGEventRef up = CGEventCreateMouseEvent(source, kCGEventLeftMouseUp, toPt, kCGMouseButtonLeft);
-    CGEventSetFlags(up, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, up); CFRelease(up); usleep(25000);
+    if (up) { CGEventSetFlags(up, kCGEventFlagMaskCommand); CGEventPost(kCGHIDEventTap, up); CFRelease(up); }
+    usleep(25000);
     CGEventRef cmdUp = CGEventCreateKeyboardEvent(source, (CGKeyCode)55, false);
-    CGEventPost(kCGHIDEventTap, cmdUp); CFRelease(cmdUp); usleep(20000);
+    if (cmdUp) { CGEventPost(kCGHIDEventTap, cmdUp); CFRelease(cmdUp); }
+    usleep(20000);
 
     CGEventRef restoreMove = CGEventCreateMouseEvent(source, kCGEventMouseMoved, originalPos, kCGMouseButtonLeft);
-    CGEventPost(kCGHIDEventTap, restoreMove); CFRelease(restoreMove);
+    if (restoreMove) { CGEventPost(kCGHIDEventTap, restoreMove); CFRelease(restoreMove); }
     CFRelease(source);
 }
 
@@ -108,7 +121,8 @@
         if (layer < 25 || layer > 102) continue;
         CGRect r = CGRectZero;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &r)) continue;
-        if (r.size.height <= 48.0) continue;
+        CGFloat minH = (layer >= 100) ? 20.0 : 48.0;
+        if (r.size.height <= minH) continue;
         if (CGRectContainsPoint(r, quartzPoint)) {
             if (self.activeRehideTargetPID == 0 || wPID == self.activeRehideTargetPID || layer >= 100) {
                 return YES;
@@ -134,7 +148,8 @@
         NSPoint loc = [NSEvent mouseLocation];
         NSScreen *scr = strongSelf.activeScreenProvider ? strongSelf.activeScreenProvider() : [NSScreen mainScreen];
         CGFloat topY = scr ? NSMaxY(scr.frame) : 900.0;
-        if (loc.y >= topY - 40.0) return;
+        BOOL inMenuBarStrip = scr ? (loc.x >= NSMinX(scr.frame) && loc.x <= NSMaxX(scr.frame) && loc.y >= topY - 40.0) : (loc.y >= topY - 40.0);
+        if (inMenuBarStrip) return;
 
         CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
         if ([strongSelf isPointInsideAnyPopupOrMenuWindow:CGPointMake(loc.x, primaryH - loc.y)]) {

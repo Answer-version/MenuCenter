@@ -11,6 +11,7 @@
 #import "MCTriggerEngine.h"
 #import "MCUpdater.h"
 #import "MCViews.h"
+#import "MCSettingsPanels.h"
 
 static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventRef __unused theEvent, void *userData) {
     MCAppDelegate *delegate = (__bridge MCAppDelegate *)userData;
@@ -60,6 +61,10 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 @property (nonatomic, assign) BOOL showHiddenOnly;
 @property (nonatomic, assign) NSUInteger panelAnimToken;
 @property (nonatomic, assign) BOOL isDraggingAnyTile;
+@property (nonatomic, assign) BOOL isCapturingIcons;
+@property (nonatomic, assign) BOOL isMovingItem;
+@property (nonatomic, assign) BOOL hotKeyRegistered;
+@property (nonatomic, assign) NSInteger selectedIndex;
 @property (nonatomic, copy) NSString *searchQuery;
 @property (nonatomic, strong) NSArray<MCMenuBarItem *> *items;
 @property (nonatomic, strong) NSArray<MCMenuBarItem *> *filteredItems;
@@ -73,6 +78,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     self.isHidingEnabled = YES;
     self.showHiddenOnly = NO;
+    self.selectedIndex = -1;
     self.searchQuery = @"";
     self.items = @[];
     self.liveItems = [NSMutableArray array];
@@ -86,6 +92,9 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     self.scanner = [[MCScanner alloc] initWithPreferences:self.preferences iconService:self.iconService];
     self.triggerEngine = [[MCTriggerEngine alloc] init];
     __weak typeof(self) weakSelf = self;
+    self.scanner.activeScreenProvider = ^NSScreen * _Nullable {
+        return [weakSelf activeMenuBarScreen];
+    };
     self.triggerEngine.activeScreenProvider = ^NSScreen * _Nullable {
         return [weakSelf activeMenuBarScreen];
     };
@@ -94,9 +103,9 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         [weakSelf updateSpacerLength];
     };
 
+    [self registerGlobalHotKey];
     [self setupTriggerItem];
     [self setupSpacerItem];
-    [self registerGlobalHotKey];
 
     [[NSDistributedNotificationCenter defaultCenter] addObserver:self selector:@selector(themeDidChange:) name:@"AppleInterfaceThemeChangedNotification" object:nil];
     [[[NSWorkspace sharedWorkspace] notificationCenter] addObserver:self selector:@selector(appDidLaunch:) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
@@ -136,18 +145,74 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     return self.triggerItem.button.window.screen ?: [NSScreen mainScreen];
 }
 
+- (BOOL)isLightGlassActive {
+    if (self.preferences.appearanceMode == MCAppearanceModeLight) return YES;
+    if (self.preferences.appearanceMode == MCAppearanceModeDark) return NO;
+    NSAppearanceName match = [[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    return [match isEqualToString:NSAppearanceNameAqua];
+}
+
+- (void)applyPanelTheme {
+    if (!self.panelRootView) return;
+    BOOL light = [self isLightGlassActive];
+    CGFloat op = self.preferences.panelOpacity;
+    if (self.preferences.appearanceMode == MCAppearanceModeLight) {
+        self.panelRootView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantLight];
+    } else if (self.preferences.appearanceMode == MCAppearanceModeDark) {
+        self.panelRootView.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+    } else {
+        self.panelRootView.appearance = nil;
+    }
+    self.panelRootView.layer.backgroundColor = light
+        ? [[NSColor colorWithCalibratedRed:0.95 green:0.96 blue:0.98 alpha:op] CGColor]
+        : [[NSColor colorWithCalibratedRed:0.14 green:0.15 blue:0.18 alpha:op] CGColor];
+    self.panelRootView.layer.borderColor = (light
+        ? [[NSColor blackColor] colorWithAlphaComponent:0.14]
+        : [[NSColor whiteColor] colorWithAlphaComponent:0.28]).CGColor;
+    self.searchBox.layer.borderColor = (light
+        ? [[NSColor blackColor] colorWithAlphaComponent:0.12]
+        : [[NSColor whiteColor] colorWithAlphaComponent:0.18]).CGColor;
+
+    self.togglePill.isLightGlass = light;
+    self.filterPill.isLightGlass = light;
+    self.refreshPill.isLightGlass = light;
+    self.managePill.isLightGlass = light;
+    self.scBanner.isLightGlass = light;
+    self.axBanner.isLightGlass = light;
+}
+
 - (void)registerGlobalHotKey {
-    EventTypeSpec eventType = { kEventClassKeyboard, kEventHotKeyPressed };
-    OSStatus handlerStatus = InstallApplicationEventHandler(&MCHotKeyHandler, 1, &eventType, (__bridge void *)self, &_hotKeyHandlerRef);
-    if (handlerStatus != noErr) {
-        NSLog(@"[MenuCenter] Failed to install hotkey handler: %d", (int)handlerStatus);
-        return;
+    if (self.hotKeyRef) {
+        UnregisterEventHotKey(self.hotKeyRef);
+        self.hotKeyRef = NULL;
+    }
+    self.hotKeyRegistered = NO;
+    if (!self.hotKeyHandlerRef) {
+        EventTypeSpec eventType = { kEventClassKeyboard, kEventHotKeyPressed };
+        OSStatus handlerStatus = InstallApplicationEventHandler(&MCHotKeyHandler, 1, &eventType, (__bridge void *)self, &_hotKeyHandlerRef);
+        if (handlerStatus != noErr) {
+            NSLog(@"[MenuCenter] Failed to install hotkey handler: %d", (int)handlerStatus);
+            return;
+        }
     }
     EventHotKeyID hotKeyID = { 'MCTR', 1 };
-    OSStatus regStatus = RegisterEventHotKey(kVK_ANSI_M, optionKey, hotKeyID, GetApplicationEventTarget(), 0, &_hotKeyRef);
+    OSStatus regStatus = RegisterEventHotKey(self.preferences.hotKeyCode, self.preferences.hotKeyCarbonModifiers, hotKeyID, GetApplicationEventTarget(), 0, &_hotKeyRef);
     if (regStatus != noErr) {
-        NSLog(@"[MenuCenter] Global hotkey Option+M registration failed: %d", (int)regStatus);
+        NSLog(@"[MenuCenter] Global hotkey registration failed: %d", (int)regStatus);
+        [self updateTriggerToolTip];
+        return;
     }
+    self.hotKeyRegistered = YES;
+    [self updateTriggerToolTip];
+}
+
+- (void)updateTriggerToolTip {
+    NSStatusBarButton *btn = self.triggerItem.button;
+    if (!btn) return;
+    NSString *hk = MCHotKeyDisplayString(self.preferences.hotKeyCode, self.preferences.hotKeyCarbonModifiers);
+    btn.toolTip = self.hotKeyRegistered
+        ? [NSString stringWithFormat:@"MenuCenter (%@)", hk]
+        : [NSString stringWithFormat:MCLocalized(@"MenuCenter（快捷键 %@ 已被占用）", @"MenuCenter (%@ unavailable)"), hk];
 }
 
 - (void)setupTriggerItem {
@@ -160,7 +225,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         btn.image = img;
         btn.target = self;
         btn.action = @selector(togglePanel);
-        btn.toolTip = @"MenuCenter (⌥M)";
+        [self updateTriggerToolTip];
 
         MCHoverTrackerView *tracker = [[MCHoverTrackerView alloc] initWithFrame:btn.bounds];
         tracker.autoresizingMask = (NSViewWidthSizable | NSViewHeightSizable);
@@ -208,6 +273,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 
 - (void)themeDidChange:(NSNotification * __unused)note {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self applyPanelTheme];
         [self refreshAfterEnvironmentChange];
     });
 }
@@ -222,36 +288,75 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 - (void)refreshAfterEnvironmentChange {
     __weak typeof(self) weakSelf = self;
     [self.scanner scanAsyncOnScreen:[self activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
-        weakSelf.items = items;
-        NSArray<MCMenuBarItem *> *needed = [weakSelf.iconService itemsNeedingLiveCaptureFrom:items preferColorfulAppIcons:weakSelf.preferences.preferColorfulAppIcons];
-        if (needed.count > 0 && CGPreflightScreenCaptureAccess()) {
-            [weakSelf captureAllIconsWhileVisibleAndOpenPanel:NO];
-        } else if (weakSelf.panel && weakSelf.panel.isVisible && !weakSelf.isDraggingAnyTile) {
-            [weakSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        MCAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.items = items;
+        if (!CGPreflightScreenCaptureAccess()) {
+            if (strongSelf.panel && strongSelf.panel.isVisible && !strongSelf.isDraggingAnyTile) {
+                [strongSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+            }
+            return;
+        }
+        NSMutableArray<MCMenuBarItem *> *onScreenTargets = [NSMutableArray array];
+        for (MCMenuBarItem *m in [strongSelf.iconService itemsNeedingLiveCaptureFrom:items preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons iconOverrides:strongSelf.preferences.iconOverrides]) {
+            if (m.isOnScreen) [onScreenTargets addObject:m];
+        }
+        if (onScreenTargets.count > 0) {
+            [strongSelf.iconService captureIconsForItems:onScreenTargets preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons iconOverrides:strongSelf.preferences.iconOverrides completion:^{
+                MCAppDelegate *s2 = weakSelf;
+                if (!s2) return;
+                [s2.iconService applyCachedLiveIconsToItems:s2.items preferColorfulAppIcons:s2.preferences.preferColorfulAppIcons iconOverrides:s2.preferences.iconOverrides];
+                if (s2.panel && s2.panel.isVisible && !s2.isDraggingAnyTile) {
+                    [s2 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+                }
+            }];
+        } else if (strongSelf.panel && strongSelf.panel.isVisible && !strongSelf.isDraggingAnyTile) {
+            [strongSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
         }
     }];
 }
 
 - (void)appDidTerminate:(NSNotification *)note {
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (app) [self.scanner removeKnownPID:app.processIdentifier];
+    if (app) {
+        [self.scanner removeKnownPID:app.processIdentifier];
+        [self.iconService evictCacheForBundleID:app.bundleIdentifier];
+    }
 }
 
 - (void)appDidLaunch:(NSNotification *)note {
+    if (!AXIsProcessTrusted()) return;
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
-    if (!app) return;
+    pid_t myPID = [[NSProcessInfo processInfo] processIdentifier];
+    if (!MCIsAppCandidateForMenuBar(app, myPID)) return;
     pid_t launchedPID = app.processIdentifier;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf.scanner probeLaunchedPID:launchedPID onDetected:^{
-            [weakSelf.scanner scanAsyncOnScreen:[weakSelf activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
-                weakSelf.items = items;
-                NSMutableArray<MCMenuBarItem *> *missing = [NSMutableArray array];
-                for (MCMenuBarItem *m in [weakSelf.iconService itemsNeedingLiveCaptureFrom:items preferColorfulAppIcons:weakSelf.preferences.preferColorfulAppIcons]) {
-                    if (!weakSelf.iconService.liveIconCache[m.stableKey]) [missing addObject:m];
+        MCAppDelegate *s0 = weakSelf;
+        if (!s0) return;
+        [s0.scanner probeLaunchedPID:launchedPID onDetected:^{
+            MCAppDelegate *s1 = weakSelf;
+            if (!s1) return;
+            [s1.scanner scanAsyncOnScreen:[s1 activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
+                MCAppDelegate *s2 = weakSelf;
+                if (!s2) return;
+                s2.items = items;
+                if (s2.panel && s2.panel.isVisible && !s2.isDraggingAnyTile) {
+                    [s2 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
                 }
-                if (missing.count > 0) {
-                    [weakSelf.iconService captureIconsForItems:missing preferColorfulAppIcons:weakSelf.preferences.preferColorfulAppIcons completion:nil];
+                NSMutableArray<MCMenuBarItem *> *missingOnScreen = [NSMutableArray array];
+                for (MCMenuBarItem *m in [s2.iconService itemsNeedingLiveCaptureFrom:items preferColorfulAppIcons:s2.preferences.preferColorfulAppIcons iconOverrides:s2.preferences.iconOverrides]) {
+                    if (m.isOnScreen && !s2.iconService.liveIconCache[m.stableKey]) [missingOnScreen addObject:m];
+                }
+                if (missingOnScreen.count > 0) {
+                    [s2.iconService captureIconsForItems:missingOnScreen preferColorfulAppIcons:s2.preferences.preferColorfulAppIcons iconOverrides:s2.preferences.iconOverrides completion:^{
+                        MCAppDelegate *s3 = weakSelf;
+                        if (!s3) return;
+                        [s3.iconService applyCachedLiveIconsToItems:s3.items preferColorfulAppIcons:s3.preferences.preferColorfulAppIcons iconOverrides:s3.preferences.iconOverrides];
+                        if (s3.panel && s3.panel.isVisible && !s3.isDraggingAnyTile) {
+                            [s3 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+                        }
+                    }];
                 }
             }];
         }];
@@ -259,26 +364,43 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 }
 
 - (void)captureAllIconsWhileVisibleAndOpenPanel:(BOOL)shouldOpen {
-    NSArray<MCMenuBarItem *> *targets = [self.iconService itemsNeedingLiveCaptureFrom:self.items preferColorfulAppIcons:self.preferences.preferColorfulAppIcons];
+    if (self.isCapturingIcons) {
+        if (shouldOpen) [self openPanel];
+        return;
+    }
+    NSArray<MCMenuBarItem *> *targets = [self.iconService itemsNeedingLiveCaptureFrom:self.items preferColorfulAppIcons:self.preferences.preferColorfulAppIcons iconOverrides:self.preferences.iconOverrides];
     if (!CGPreflightScreenCaptureAccess() || targets.count == 0) {
         if (shouldOpen) [self openPanel];
         else if (self.panel && self.panel.isVisible && !self.isDraggingAnyTile) [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
         return;
     }
 
-    BOOL restoreHiding = self.isHidingEnabled;
-    if (restoreHiding) self.spacerItem.length = 18.0;
+    self.isCapturingIcons = YES;
+    if (self.isHidingEnabled) self.spacerItem.length = 18.0;
 
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.26 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf.scanner scanAsyncOnScreen:[weakSelf activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
-            weakSelf.items = items;
-            [weakSelf.iconService captureIconsForItems:items preferColorfulAppIcons:weakSelf.preferences.preferColorfulAppIcons completion:^{
-                if (restoreHiding) weakSelf.spacerItem.length = [weakSelf computedHideSpacerLength];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [weakSelf.iconService applyCachedLiveIconsToItems:weakSelf.items preferColorfulAppIcons:weakSelf.preferences.preferColorfulAppIcons];
-                    if (shouldOpen) [weakSelf openPanel];
-                    else if (weakSelf.panel && weakSelf.panel.isVisible && !weakSelf.isDraggingAnyTile) [weakSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        MCAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf.scanner scanAsyncOnScreen:[strongSelf activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *expandedItems) {
+            MCAppDelegate *s1 = weakSelf;
+            if (!s1) return;
+            [s1.iconService captureIconsForItems:expandedItems preferColorfulAppIcons:s1.preferences.preferColorfulAppIcons iconOverrides:s1.preferences.iconOverrides completion:^{
+                MCAppDelegate *s2 = weakSelf;
+                if (!s2) return;
+                [s2 updateSpacerLength];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MCAppDelegate *s3 = weakSelf;
+                    if (!s3) return;
+                    [s3.scanner scanAsyncOnScreen:[s3 activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *settledItems) {
+                        MCAppDelegate *s4 = weakSelf;
+                        if (!s4) return;
+                        s4.isCapturingIcons = NO;
+                        s4.items = settledItems;
+                        [s4.iconService applyCachedLiveIconsToItems:s4.items preferColorfulAppIcons:s4.preferences.preferColorfulAppIcons iconOverrides:s4.preferences.iconOverrides];
+                        if (shouldOpen) [s4 openPanel];
+                        else if (s4.panel && s4.panel.isVisible && !s4.isDraggingAnyTile) [s4 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+                    }];
                 });
             }];
         }];
@@ -304,10 +426,14 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         if (weakSelf.searchQuery.length > 0) {
             weakSelf.searchQuery = @"";
             weakSelf.searchField.stringValue = @"";
+            weakSelf.selectedIndex = -1;
             [weakSelf layoutPanelAndRebuildGridWithWidth:width resetScroll:YES];
         } else {
             [weakSelf closePanel];
         }
+    };
+    self.panel.onKeyDownEvent = ^BOOL(NSEvent *event) {
+        return [weakSelf handleNavigationKeyEvent:event];
     };
 
     NSVisualEffectView *root = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, width, 320.0)];
@@ -471,6 +597,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     [managePill addSubview:mLabel];
     self.managePill = managePill;
     [root addSubview:managePill];
+    [self applyPanelTheme];
 }
 
 - (void)clearGridTiles {
@@ -511,18 +638,126 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     } completionHandler:nil];
 }
 
+- (void)configureTile:(MCGlassPillButton *)tile
+             withItem:(MCMenuBarItem *)item
+                frame:(NSRect)tileFrame
+           isSelected:(BOOL)isSelected
+           lightGlass:(BOOL)lightGlass {
+    __weak typeof(self) weakSelf = self;
+    __weak MCGlassPillButton *weakTile = tile;
+    tile.stableKey = item.stableKey;
+    tile.frame = tileFrame;
+    tile.isDraggable = YES;
+    tile.isLightGlass = lightGlass;
+    tile.isSelected = isSelected;
+    tile.isDropTarget = NO;
+    tile.toolTip = [NSString stringWithFormat:@"%@ (%@)", item.displayName, MCLocalized(@"左键打开 / 拖动排序 / 右键更多", @"Click / Drag / Right-click")];
+    tile.onClick = ^{ [weakSelf triggerItem:item rightClick:NO]; };
+    tile.onRightClick = ^(NSEvent *event) { [weakSelf showContextMenuForItem:item inView:weakTile event:event]; };
+    tile.onDragMoved = ^(NSPoint centerPt) {
+        MCAppDelegate *strongSelf = weakSelf;
+        MCGlassPillButton *strongTile = weakTile;
+        if (!strongSelf || !strongTile) return;
+        strongSelf.isDraggingAnyTile = YES;
+        strongTile.isDropTarget = YES;
+        NSUInteger curIdx = [strongSelf.liveTiles indexOfObject:strongTile];
+        if (curIdx == NSNotFound) return;
+        NSUInteger targetIdx = curIdx;
+        CGFloat bestDist = CGFLOAT_MAX;
+        for (NSUInteger j = 0; j < strongSelf.liveRects.count; j++) {
+            NSRect r = [strongSelf.liveRects[j] rectValue];
+            CGFloat d = hypot(centerPt.x - NSMidX(r), centerPt.y - NSMidY(r));
+            if (d < bestDist) { bestDist = d; targetIdx = j; }
+        }
+        if (targetIdx != curIdx) {
+            MCMenuBarItem *movedModel = strongSelf.liveItems[curIdx];
+            [strongSelf.liveItems removeObjectAtIndex:curIdx];
+            [strongSelf.liveItems insertObject:movedModel atIndex:targetIdx];
+            [strongSelf.liveTiles removeObjectAtIndex:curIdx];
+            [strongSelf.liveTiles insertObject:strongTile atIndex:targetIdx];
+            [strongSelf reflowLiveTilesExcluding:strongTile];
+        }
+    };
+    tile.onDragEnded = ^{
+        MCAppDelegate *strongSelf = weakSelf;
+        MCGlassPillButton *strongTile = weakTile;
+        if (!strongSelf) return;
+        strongSelf.isDraggingAnyTile = NO;
+        if (strongTile) strongTile.isDropTarget = NO;
+        NSUInteger finalIdx = strongTile ? [strongSelf.liveTiles indexOfObject:strongTile] : NSNotFound;
+        [strongSelf commitLiveOrderDraggedItem:item finalIndex:finalIdx];
+    };
+
+    BOOL showWideLabel = (!item.isLiveCaptured && tileFrame.size.width > self.gridTileW + 10.0);
+    NSImageView *iconView = tile.tileIconView;
+    NSTextField *lbl = tile.tileLabel;
+    NSView *dot = tile.tileDotView;
+
+    if (!iconView) {
+        iconView = [[NSImageView alloc] initWithFrame:NSZeroRect];
+        tile.tileIconView = iconView;
+        [tile addSubview:iconView];
+    }
+    iconView.image = item.iconImage;
+
+    if (showWideLabel) {
+        iconView.frame = NSMakeRect(14, 12, 30, 30);
+        iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
+        if (!lbl) {
+            lbl = [NSTextField labelWithString:item.displayName];
+            lbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+            lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            tile.tileLabel = lbl;
+            [tile addSubview:lbl];
+        }
+        lbl.stringValue = item.displayName;
+        lbl.textColor = lightGlass ? [NSColor labelColor] : [NSColor whiteColor];
+        lbl.frame = NSMakeRect(50, 19, tileFrame.size.width - 62, 16);
+        lbl.hidden = NO;
+    } else {
+        CGFloat iconPadX = item.isLiveCaptured ? 8.0 : 12.0;
+        CGFloat iconPadY = item.isLiveCaptured ? 10.0 : 12.0;
+        iconView.frame = NSMakeRect(iconPadX, iconPadY, tileFrame.size.width - iconPadX * 2, tileFrame.size.height - iconPadY * 2);
+        iconView.imageScaling = item.isLiveCaptured ? NSImageScaleProportionallyDown : NSImageScaleProportionallyUpOrDown;
+        if (lbl) lbl.hidden = YES;
+    }
+
+    if (item.isPinned || item.isOffscreen) {
+        if (!dot) {
+            dot = [[NSView alloc] initWithFrame:NSZeroRect];
+            dot.wantsLayer = YES;
+            tile.tileDotView = dot;
+            [tile addSubview:dot];
+        }
+        CGFloat dSize = item.isPinned ? 6.0 : 5.0;
+        dot.frame = NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, dSize, dSize);
+        dot.layer.cornerRadius = dSize / 2.0;
+        dot.layer.backgroundColor = (item.isPinned ? [NSColor systemOrangeColor] : [NSColor controlAccentColor]).CGColor;
+        dot.hidden = NO;
+    } else if (dot) {
+        dot.hidden = YES;
+    }
+}
+
 - (void)layoutPanelAndRebuildGridWithWidth:(CGFloat)width resetScroll:(BOOL)resetScroll {
     [self ensurePanelShellWithWidth:width];
+    [self applyPanelTheme];
 
     CGFloat pad = 14.0, innerW = width - pad * 2;
     BOOL hasAX = AXIsProcessTrusted();
     BOOL hasScreenCap = CGPreflightScreenCaptureAccess();
+    BOOL lightGlass = [self isLightGlassActive];
     NSPoint prevScroll = self.gridScrollView.contentView.bounds.origin;
 
     self.toggleBadge.layer.backgroundColor = self.isHidingEnabled ? [NSColor controlAccentColor].CGColor : [[NSColor labelColor] colorWithAlphaComponent:0.14].CGColor;
     self.toggleEyeIcon.image = [NSImage imageWithSystemSymbolName:(self.isHidingEnabled ? @"eye.slash.fill" : @"eye.fill") accessibilityDescription:nil];
     self.toggleEyeIcon.contentTintColor = self.isHidingEnabled ? [NSColor whiteColor] : [NSColor labelColor];
-    self.toggleSubLabel.stringValue = self.isHidingEnabled ? MCLocalized(@"已自动隐藏 · ⌥M", @"Auto-Hidden · ⌥M") : MCLocalized(@"全部展开 · ⌥M", @"Expanded · ⌥M");
+    if (self.hotKeyRegistered) {
+        NSString *hk = MCHotKeyDisplayString(self.preferences.hotKeyCode, self.preferences.hotKeyCarbonModifiers);
+        self.toggleSubLabel.stringValue = [NSString stringWithFormat:@"%@ · %@", self.isHidingEnabled ? MCLocalized(@"已自动隐藏", @"Auto-Hidden") : MCLocalized(@"全部展开", @"Expanded"), hk];
+    } else {
+        self.toggleSubLabel.stringValue = self.isHidingEnabled ? MCLocalized(@"已自动隐藏", @"Auto-Hidden") : MCLocalized(@"全部展开", @"Expanded");
+    }
 
     self.filterPill.isActive = self.showHiddenOnly;
     self.filterIcon.image = [NSImage imageWithSystemSymbolName:(self.showHiddenOnly ? @"line.3.horizontal.decrease.circle.fill" : @"square.grid.2x2") accessibilityDescription:nil];
@@ -542,6 +777,11 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         [displayItems addObject:item];
     }
     self.filteredItems = displayItems;
+    if (displayItems.count == 0) {
+        self.selectedIndex = -1;
+    } else if (self.selectedIndex >= (NSInteger)displayItems.count) {
+        self.selectedIndex = (NSInteger)displayItems.count - 1;
+    }
 
     CGFloat headerH = 50.0, searchH = 30.0;
     CGFloat permCount = (hasAX ? 0 : 1) + (hasScreenCap ? 0 : 1);
@@ -553,7 +793,18 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     self.gridTileW = (innerW - self.gridTileGap * (self.gridCols - 1)) / self.gridCols;
     self.gridTileH = 54.0;
 
-    [self clearGridTiles];
+    // Collect existing tiles for view reuse keyed by stableKey
+    NSMutableDictionary<NSString *, MCGlassPillButton *> *reusable = [NSMutableDictionary dictionaryWithCapacity:self.liveTiles.count];
+    for (MCGlassPillButton *t in self.liveTiles) {
+        if (t.stableKey.length > 0 && !reusable[t.stableKey]) reusable[t.stableKey] = t;
+        else { [t clearCallbacks]; [t removeFromSuperview]; }
+    }
+    for (NSView *sub in [self.gridDocView.subviews copy]) {
+        if (![sub isKindOfClass:[MCGlassPillButton class]]) [sub removeFromSuperview];
+    }
+    [self.liveItems removeAllObjects];
+    [self.liveTiles removeAllObjects];
+    [self.liveRects removeAllObjects];
 
     NSInteger curCol = 0, curRow = 0;
     for (MCMenuBarItem *item in displayItems) {
@@ -612,7 +863,6 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     CGFloat pillW = self.managePill.frame.size.width;
     self.managePill.frame = NSMakeRect((width - pillW) / 2.0, y + 1, pillW, 28.0);
 
-    __weak typeof(self) weakSelf = self;
     if (displayItems.count == 0) {
         NSTextField *empty = [NSTextField labelWithString:MCLocalized(@"未找到匹配的菜单栏图标", @"No matching menu bar icons")];
         empty.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
@@ -624,79 +874,21 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         for (NSUInteger i = 0; i < displayItems.count; i++) {
             MCMenuBarItem *item = displayItems[i];
             NSRect tileFrame = [self.liveRects[i] rectValue];
-
-            MCGlassPillButton *tile = [[MCGlassPillButton alloc] initWithFrame:tileFrame radius:20.0];
-            tile.isDraggable = YES;
-            tile.toolTip = [NSString stringWithFormat:@"%@ (%@)", item.displayName, MCLocalized(@"左键打开 / 拖动排序 / 右键更多", @"Click / Drag / Right-click")];
-            tile.onClick = ^{ [weakSelf triggerItem:item rightClick:NO]; };
-            __weak MCGlassPillButton *weakTile = tile;
-            tile.onRightClick = ^(NSEvent *event) { [weakSelf showContextMenuForItem:item inView:weakTile event:event]; };
-            tile.onDragMoved = ^(NSPoint centerPt) {
-                MCAppDelegate *strongSelf = weakSelf;
-                MCGlassPillButton *strongTile = weakTile;
-                if (!strongSelf || !strongTile) return;
-                strongSelf.isDraggingAnyTile = YES;
-                NSUInteger curIdx = [strongSelf.liveTiles indexOfObject:strongTile];
-                if (curIdx == NSNotFound) return;
-                NSUInteger targetIdx = curIdx;
-                CGFloat bestDist = CGFLOAT_MAX;
-                for (NSUInteger j = 0; j < strongSelf.liveRects.count; j++) {
-                    NSRect r = [strongSelf.liveRects[j] rectValue];
-                    CGFloat d = hypot(centerPt.x - NSMidX(r), centerPt.y - NSMidY(r));
-                    if (d < bestDist) { bestDist = d; targetIdx = j; }
-                }
-                if (targetIdx != curIdx) {
-                    MCMenuBarItem *movedModel = strongSelf.liveItems[curIdx];
-                    [strongSelf.liveItems removeObjectAtIndex:curIdx];
-                    [strongSelf.liveItems insertObject:movedModel atIndex:targetIdx];
-                    [strongSelf.liveTiles removeObjectAtIndex:curIdx];
-                    [strongSelf.liveTiles insertObject:strongTile atIndex:targetIdx];
-                    [strongSelf reflowLiveTilesExcluding:strongTile];
-                }
-            };
-            tile.onDragEnded = ^{
-                MCAppDelegate *strongSelf = weakSelf;
-                MCGlassPillButton *strongTile = weakTile;
-                if (!strongSelf) return;
-                strongSelf.isDraggingAnyTile = NO;
-                NSUInteger finalIdx = strongTile ? [strongSelf.liveTiles indexOfObject:strongTile] : NSNotFound;
-                [strongSelf commitLiveOrderDraggedItem:item finalIndex:finalIdx];
-            };
-
-            if (!item.isLiveCaptured && tileFrame.size.width > self.gridTileW + 10.0) {
-                NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(14, 12, 30, 30)];
-                iconView.image = item.iconImage;
-                iconView.imageScaling = NSImageScaleProportionallyUpOrDown;
-                [tile addSubview:iconView];
-
-                NSTextField *lbl = [NSTextField labelWithString:item.displayName];
-                lbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-                lbl.textColor = [NSColor whiteColor];
-                lbl.lineBreakMode = NSLineBreakByTruncatingTail;
-                lbl.frame = NSMakeRect(50, 19, tileFrame.size.width - 62, 16);
-                [tile addSubview:lbl];
+            MCGlassPillButton *tile = reusable[item.stableKey];
+            if (tile) {
+                [reusable removeObjectForKey:item.stableKey];
             } else {
-                CGFloat iconPadX = item.isLiveCaptured ? 8.0 : 12.0;
-                CGFloat iconPadY = item.isLiveCaptured ? 10.0 : 12.0;
-                NSImageView *iconView = [[NSImageView alloc] initWithFrame:NSMakeRect(iconPadX, iconPadY, tileFrame.size.width - iconPadX * 2, tileFrame.size.height - iconPadY * 2)];
-                iconView.image = item.iconImage;
-                iconView.imageScaling = item.isLiveCaptured ? NSImageScaleProportionallyDown : NSImageScaleProportionallyUpOrDown;
-                [tile addSubview:iconView];
+                tile = [[MCGlassPillButton alloc] initWithFrame:tileFrame radius:20.0];
+                [self.gridDocView addSubview:tile];
             }
-
-            if (item.isPinned) {
-                NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, 6, 6)];
-                dot.wantsLayer = YES; dot.layer.cornerRadius = 3.0; dot.layer.backgroundColor = [NSColor systemOrangeColor].CGColor;
-                [tile addSubview:dot];
-            } else if (item.isOffscreen) {
-                NSView *dot = [[NSView alloc] initWithFrame:NSMakeRect(tileFrame.size.width - 12, tileFrame.size.height - 12, 5, 5)];
-                dot.wantsLayer = YES; dot.layer.cornerRadius = 2.5; dot.layer.backgroundColor = [NSColor controlAccentColor].CGColor;
-                [tile addSubview:dot];
-            }
-
+            [self configureTile:tile withItem:item frame:tileFrame isSelected:((NSInteger)i == self.selectedIndex) lightGlass:lightGlass];
             [self.liveTiles addObject:tile];
-            [self.gridDocView addSubview:tile];
         }
+    }
+
+    for (MCGlassPillButton *unused in reusable.allValues) {
+        [unused clearCallbacks];
+        [unused removeFromSuperview];
     }
 
     CGFloat maxScrollY = MAX(0.0, gridContentH - scrollH);
@@ -769,14 +961,14 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
             [strongSelf layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
         }
         NSMutableArray<MCMenuBarItem *> *missingOnScreen = [NSMutableArray array];
-        for (MCMenuBarItem *m in [strongSelf.iconService itemsNeedingLiveCaptureFrom:strongSelf.items preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons]) {
+        for (MCMenuBarItem *m in [strongSelf.iconService itemsNeedingLiveCaptureFrom:strongSelf.items preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons iconOverrides:strongSelf.preferences.iconOverrides]) {
             if (!strongSelf.iconService.liveIconCache[m.stableKey] && m.isOnScreen) [missingOnScreen addObject:m];
         }
         if (missingOnScreen.count > 0) {
-            [strongSelf.iconService captureIconsForItems:missingOnScreen preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons completion:^{
+            [strongSelf.iconService captureIconsForItems:missingOnScreen preferColorfulAppIcons:strongSelf.preferences.preferColorfulAppIcons iconOverrides:strongSelf.preferences.iconOverrides completion:^{
                 MCAppDelegate *s2 = weakSelf;
                 if (!s2 || !s2.panel || !s2.panel.isVisible || s2.isDraggingAnyTile) return;
-                [s2.iconService applyCachedLiveIconsToItems:s2.items preferColorfulAppIcons:s2.preferences.preferColorfulAppIcons];
+                [s2.iconService applyCachedLiveIconsToItems:s2.items preferColorfulAppIcons:s2.preferences.preferColorfulAppIcons iconOverrides:s2.preferences.iconOverrides];
                 [s2 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
             }];
         }
@@ -792,27 +984,73 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     CGFloat y = NSMinY(btnFrame) - self.panel.frame.size.height - 8.0;
     if (x < NSMinX(screenFrame) + 8.0) x = NSMinX(screenFrame) + 8.0;
     if (x + self.panel.frame.size.width > NSMaxX(screenFrame) - 8.0) x = NSMaxX(screenFrame) - self.panel.frame.size.width - 8.0;
+    if (y < NSMinY(screenFrame) + 8.0) y = NSMinY(screenFrame) + 8.0;
+    if (y + self.panel.frame.size.height > NSMaxY(screenFrame) - 8.0) y = NSMaxY(screenFrame) - self.panel.frame.size.height - 8.0;
     [self.panel setFrameOrigin:NSMakePoint(x, y)];
 }
 
-// MARK: - Search Delegate
+// MARK: - Search & Keyboard Navigation
+- (void)moveSelectionByDelta:(NSInteger)delta {
+    NSInteger count = (NSInteger)self.liveItems.count;
+    if (count == 0) { self.selectedIndex = -1; return; }
+    NSInteger next = (self.selectedIndex < 0) ? 0 : (self.selectedIndex + delta);
+    if (next < 0) next = 0;
+    if (next >= count) next = count - 1;
+    self.selectedIndex = next;
+    for (NSUInteger i = 0; i < self.liveTiles.count; i++) {
+        self.liveTiles[i].isSelected = ((NSInteger)i == self.selectedIndex);
+    }
+    if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.liveRects.count) {
+        NSRect r = [self.liveRects[(NSUInteger)self.selectedIndex] rectValue];
+        [self.gridScrollView.contentView scrollRectToVisible:NSInsetRect(r, 0, -4.0)];
+    }
+}
+
+- (BOOL)handleNavigationKeyEvent:(NSEvent *)event {
+    switch (event.keyCode) {
+        case 123: [self moveSelectionByDelta:-1]; return YES; // Left
+        case 124: [self moveSelectionByDelta:1]; return YES;  // Right
+        case 126: [self moveSelectionByDelta:-self.gridCols]; return YES; // Up
+        case 125: [self moveSelectionByDelta:self.gridCols]; return YES;  // Down
+        case 36:  // Return
+        case 76:  // Keypad Enter
+        case 49:  // Space
+            if (self.liveItems.count > 0) {
+                NSUInteger idx = (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.liveItems.count) ? (NSUInteger)self.selectedIndex : 0;
+                [self triggerItem:self.liveItems[idx] rightClick:NO];
+                return YES;
+            }
+            return NO;
+        default: return NO;
+    }
+}
+
 - (void)controlTextDidChange:(NSNotification *)obj {
     NSTextField *tf = obj.object;
     NSTextView *editor = (NSTextView *)[tf currentEditor];
     if (editor && [editor hasMarkedText]) return;
     self.searchQuery = tf.stringValue ?: @"";
+    self.selectedIndex = -1;
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:YES];
 }
 
 - (BOOL)control:(NSControl * __unused)control textView:(NSTextView * __unused)textView doCommandBySelector:(SEL)commandSelector {
     if (commandSelector == @selector(insertNewline:)) {
-        if (self.filteredItems.count > 0) [self triggerItem:self.filteredItems.firstObject rightClick:NO];
+        if (self.liveItems.count > 0) {
+            NSUInteger idx = (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.liveItems.count) ? (NSUInteger)self.selectedIndex : 0;
+            [self triggerItem:self.liveItems[idx] rightClick:NO];
+        }
         return YES;
     }
+    if (commandSelector == @selector(moveDown:))  { [self moveSelectionByDelta:self.gridCols]; return YES; }
+    if (commandSelector == @selector(moveUp:))    { [self moveSelectionByDelta:-self.gridCols]; return YES; }
+    if (commandSelector == @selector(moveRight:) && self.selectedIndex >= 0) { [self moveSelectionByDelta:1]; return YES; }
+    if (commandSelector == @selector(moveLeft:) && self.selectedIndex >= 0)  { [self moveSelectionByDelta:-1]; return YES; }
     if (commandSelector == @selector(cancelOperation:)) {
         if (self.searchQuery.length > 0) {
             self.searchQuery = @"";
             self.searchField.stringValue = @"";
+            self.selectedIndex = -1;
             [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:YES];
         } else {
             [self closePanel];
@@ -826,38 +1064,61 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 - (void)commitLiveOrderDraggedItem:(MCMenuBarItem *)draggedItem finalIndex:(NSUInteger)finalIdx {
     BOOL changedPin = NO;
     if (finalIdx != NSNotFound && self.liveItems.count > 1) {
-        BOOL neighborPinned = NO;
-        if (finalIdx > 0 && self.liveItems[finalIdx - 1].isPinned) neighborPinned = YES;
-        if (finalIdx + 1 < self.liveItems.count && self.liveItems[finalIdx + 1].isPinned) neighborPinned = YES;
-        if (finalIdx == 0 && self.liveItems.count > 1 && self.liveItems[1].isPinned && !draggedItem.isPinned) neighborPinned = YES;
-        if (finalIdx + 1 < self.liveItems.count && !self.liveItems[finalIdx + 1].isPinned &&
-            (finalIdx == 0 || !self.liveItems[finalIdx - 1].isPinned) && draggedItem.isPinned) {
-            neighborPinned = NO;
+        BOOL shouldPin = draggedItem.isPinned;
+        if (!draggedItem.isPinned && finalIdx + 1 < self.liveItems.count && self.liveItems[finalIdx + 1].isPinned) {
+            shouldPin = YES;
+        } else if (draggedItem.isPinned && finalIdx > 0 && !self.liveItems[finalIdx - 1].isPinned) {
+            shouldPin = NO;
         }
-        if (neighborPinned && !draggedItem.isPinned) {
-            draggedItem.isPinned = YES;
-            [self.preferences.pinnedKeys addObject:draggedItem.stableKey];
-            changedPin = YES;
-        } else if (!neighborPinned && draggedItem.isPinned) {
-            draggedItem.isPinned = NO;
-            [self.preferences.pinnedKeys removeObject:draggedItem.stableKey];
+        if (shouldPin != draggedItem.isPinned) {
+            draggedItem.isPinned = shouldPin;
+            if (shouldPin) [self.preferences.pinnedKeys addObject:draggedItem.stableKey];
+            else [self.preferences.pinnedKeys removeObject:draggedItem.stableKey];
+            [self.preferences savePinnedKeys];
             changedPin = YES;
         }
-        if (changedPin) [self.preferences savePinnedKeys];
     }
 
-    NSMutableArray<NSString *> *order = [NSMutableArray arrayWithCapacity:self.liveItems.count];
-    for (MCMenuBarItem *m in self.liveItems) [order addObject:m.stableKey];
-    for (NSString *k in self.preferences.customOrder) {
-        if (![order containsObject:k]) [order addObject:k];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    BOOL isFiltered = (self.showHiddenOnly || self.searchQuery.length > 0);
+    if (!isFiltered) {
+        for (MCMenuBarItem *m in self.liveItems) [order addObject:m.stableKey];
+        for (NSString *k in self.preferences.customOrder) {
+            if (![order containsObject:k]) [order addObject:k];
+        }
+    } else {
+        for (MCMenuBarItem *m in self.items) {
+            if (![order containsObject:m.stableKey]) [order addObject:m.stableKey];
+        }
+        for (NSString *k in self.preferences.customOrder) {
+            if (![order containsObject:k]) [order addObject:k];
+        }
+        if (finalIdx != NSNotFound && self.liveItems.count > 1) {
+            [order removeObject:draggedItem.stableKey];
+            NSUInteger insertPos = NSNotFound;
+            if (finalIdx == 0) {
+                NSString *nextKey = self.liveItems[1].stableKey;
+                insertPos = [order indexOfObject:nextKey];
+            } else {
+                NSString *prevKey = self.liveItems[finalIdx - 1].stableKey;
+                NSUInteger prevIdx = [order indexOfObject:prevKey];
+                if (prevIdx != NSNotFound) insertPos = prevIdx + 1;
+            }
+            if (insertPos != NSNotFound && insertPos <= order.count) {
+                [order insertObject:draggedItem.stableKey atIndex:insertPos];
+            } else {
+                [order addObject:draggedItem.stableKey];
+            }
+        }
     }
     self.preferences.customOrder = order;
     [self.preferences saveCustomOrder];
 
+    NSMutableArray<MCMenuBarItem *> *sorted = [self.items mutableCopy];
+    MCSortItems(sorted, self.preferences.customOrder);
+    self.items = sorted;
+
     if (changedPin) {
-        NSMutableArray<MCMenuBarItem *> *sorted = [self.items mutableCopy];
-        MCSortItems(sorted, self.preferences.customOrder);
-        self.items = sorted;
         [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
     } else if (finalIdx != NSNotFound && finalIdx < self.liveTiles.count && finalIdx < self.liveRects.count) {
         MCGlassPillButton *tile = self.liveTiles[finalIdx];
@@ -883,9 +1144,29 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     NSMenuItem *rightTrigger = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"右键触发此图标", @"Right-Click Icon") action:@selector(menuRightTrigger:) keyEquivalent:@""];
     rightTrigger.target = self; rightTrigger.representedObject = item; [menu addItem:rightTrigger];
 
-    if (item.bundleID.length > 0 && ![item.bundleID isEqualToString:@"com.apple.controlcenter"]) {
+    if (item.bundleID.length > 0 && !MCIsSystemMenuHostBundleID(item.bundleID)) {
         NSMenuItem *openAppItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"直接打开应用窗口", @"Open App Window") action:@selector(menuOpenApp:) keyEquivalent:@""];
         openAppItem.target = self; openAppItem.representedObject = item; [menu addItem:openAppItem];
+    }
+
+    if (item.hasRealAppIcon) {
+        NSString *curOverride = self.preferences.iconOverrides[item.stableKey] ?: @"";
+        NSMenu *iconSub = [[NSMenu alloc] initWithTitle:@""];
+        NSArray<NSArray<NSString *> *> *opts = @[
+            @[MCLocalized(@"自动（默认）", @"Auto (Default)"), @""],
+            @[MCLocalized(@"始终使用应用图标", @"Always App Icon"), @"app"],
+            @[MCLocalized(@"始终使用实时截图", @"Always Live Capture"), @"live"],
+        ];
+        for (NSArray<NSString *> *opt in opts) {
+            NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:opt[0] action:@selector(menuSetIconOverride:) keyEquivalent:@""];
+            mi.target = self;
+            mi.representedObject = @{ @"item": item, @"mode": opt[1] };
+            mi.state = [curOverride isEqualToString:opt[1]] ? NSControlStateValueOn : NSControlStateValueOff;
+            [iconSub addItem:mi];
+        }
+        NSMenuItem *iconMenuParent = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"图标显示", @"Icon Display") action:nil keyEquivalent:@""];
+        iconMenuParent.submenu = iconSub;
+        [menu addItem:iconMenuParent];
     }
 
     [menu addItem:[NSMenuItem separatorItem]];
@@ -930,11 +1211,40 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     [self.triggerEngine activateOwningApp:item];
 }
 
+- (void)menuSetIconOverride:(NSMenuItem *)sender {
+    NSDictionary *payload = sender.representedObject;
+    if (![payload isKindOfClass:[NSDictionary class]]) return;
+    MCMenuBarItem *item = payload[@"item"];
+    NSString *mode = payload[@"mode"];
+    if (!item) return;
+    if (mode.length == 0) [self.preferences.iconOverrides removeObjectForKey:item.stableKey];
+    else self.preferences.iconOverrides[item.stableKey] = mode;
+    [self.preferences saveIconOverrides];
+
+    if ([mode isEqualToString:@"live"] && !self.iconService.liveIconCache[item.stableKey] && item.windowID > 0 && CGPreflightScreenCaptureAccess()) {
+        __weak typeof(self) weakSelf = self;
+        [self.iconService captureIconsForItems:@[item] preferColorfulAppIcons:self.preferences.preferColorfulAppIcons iconOverrides:self.preferences.iconOverrides completion:^{
+            MCAppDelegate *s = weakSelf;
+            if (!s) return;
+            [s.iconService applyCachedLiveIconsToItems:s.items preferColorfulAppIcons:s.preferences.preferColorfulAppIcons iconOverrides:s.preferences.iconOverrides];
+            if (s.panel && s.panel.isVisible) [s layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        }];
+    } else {
+        [self.iconService applyCachedLiveIconsToItems:self.items preferColorfulAppIcons:self.preferences.preferColorfulAppIcons iconOverrides:self.preferences.iconOverrides];
+        [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+    }
+}
+
 - (void)menuIgnoreItem:(NSMenuItem *)sender {
     MCMenuBarItem *item = sender.representedObject;
     if (!item) return;
     [self.preferences.ignoredKeys addObject:item.stableKey];
     [self.preferences saveIgnoredKeys];
+    if ([self.preferences.pinnedKeys containsObject:item.stableKey]) {
+        [self.preferences.pinnedKeys removeObject:item.stableKey];
+        [self.preferences savePinnedKeys];
+        item.isPinned = NO;
+    }
     NSMutableArray<MCMenuBarItem *> *filtered = [self.items mutableCopy];
     [filtered removeObject:item];
     self.items = filtered;
@@ -956,15 +1266,53 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     NSMenuItem *colorIconItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"优先显示彩色应用图标", @"Prefer Colorful App Icons") action:@selector(togglePreferColorfulAppIcons) keyEquivalent:@""];
     colorIconItem.target = self; colorIconItem.state = self.preferences.preferColorfulAppIcons ? NSControlStateValueOn : NSControlStateValueOff; [menu addItem:colorIconItem];
 
+    NSMenu *themeSub = [[NSMenu alloc] initWithTitle:@""];
+    NSArray<NSDictionary *> *modes = @[
+        @{ @"title": MCLocalized(@"深色磨砂", @"Dark Glass"), @"val": @(MCAppearanceModeDark) },
+        @{ @"title": MCLocalized(@"浅色磨砂", @"Light Glass"), @"val": @(MCAppearanceModeLight) },
+        @{ @"title": MCLocalized(@"跟随系统", @"Follow System"), @"val": @(MCAppearanceModeSystem) },
+    ];
+    for (NSDictionary *m in modes) {
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:m[@"title"] action:@selector(selectAppearanceMode:) keyEquivalent:@""];
+        mi.target = self; mi.tag = [m[@"val"] integerValue];
+        mi.state = (self.preferences.appearanceMode == mi.tag) ? NSControlStateValueOn : NSControlStateValueOff;
+        [themeSub addItem:mi];
+    }
+    [themeSub addItem:[NSMenuItem separatorItem]];
+    NSArray<NSDictionary *> *opacities = @[
+        @{ @"title": MCLocalized(@"通透 (38%)", @"Airy (38%)"), @"val": @(0.38) },
+        @{ @"title": MCLocalized(@"标准 (52%)", @"Balanced (52%)"), @"val": @(0.52) },
+        @{ @"title": MCLocalized(@"沉稳 (72%)", @"Solid (72%)"), @"val": @(0.72) },
+    ];
+    for (NSDictionary *o in opacities) {
+        NSMenuItem *oi = [[NSMenuItem alloc] initWithTitle:o[@"title"] action:@selector(selectPanelOpacity:) keyEquivalent:@""];
+        oi.target = self; oi.representedObject = o[@"val"];
+        oi.state = (fabs(self.preferences.panelOpacity - [o[@"val"] doubleValue]) < 0.05) ? NSControlStateValueOn : NSControlStateValueOff;
+        [themeSub addItem:oi];
+    }
+    NSMenuItem *themeMenu = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"外观与透明度", @"Appearance & Opacity") action:nil keyEquivalent:@""];
+    themeMenu.submenu = themeSub;
+    [menu addItem:themeMenu];
+
+    NSString *hkTitle = [NSString stringWithFormat:@"%@ (%@)...", MCLocalized(@"设置全局快捷键", @"Global Hotkey"), MCHotKeyDisplayString(self.preferences.hotKeyCode, self.preferences.hotKeyCarbonModifiers)];
+    NSMenuItem *hotKeyItem = [[NSMenuItem alloc] initWithTitle:hkTitle action:@selector(openHotKeyRecorder) keyEquivalent:@""];
+    hotKeyItem.target = self; [menu addItem:hotKeyItem];
+
     if (self.preferences.customOrder.count > 0) {
         NSMenuItem *resetOrderItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"重置图标排序", @"Reset Icon Order") action:@selector(resetCustomOrder) keyEquivalent:@""];
         resetOrderItem.target = self; [menu addItem:resetOrderItem];
     }
     if (self.preferences.ignoredKeys.count > 0) {
-        NSString *restoreTitle = [NSString stringWithFormat:@"%@ (%lu)", MCLocalized(@"恢复已忽略图标", @"Restore Ignored Icons"), (unsigned long)self.preferences.ignoredKeys.count];
-        NSMenuItem *restoreItem = [[NSMenuItem alloc] initWithTitle:restoreTitle action:@selector(restoreIgnoredItems) keyEquivalent:@""];
-        restoreItem.target = self; [menu addItem:restoreItem];
+        NSString *manageIgnoredTitle = [NSString stringWithFormat:@"%@ (%lu)...", MCLocalized(@"管理已忽略图标", @"Manage Ignored Icons"), (unsigned long)self.preferences.ignoredKeys.count];
+        NSMenuItem *ignoredMgrItem = [[NSMenuItem alloc] initWithTitle:manageIgnoredTitle action:@selector(openIgnoredIconsManager) keyEquivalent:@""];
+        ignoredMgrItem.target = self; [menu addItem:ignoredMgrItem];
     }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"导出布局备份...", @"Export Layout...") action:@selector(exportLayoutBackup) keyEquivalent:@""];
+    exportItem.target = self; [menu addItem:exportItem];
+    NSMenuItem *importItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"导入布局备份...", @"Import Layout...") action:@selector(importLayoutBackup) keyEquivalent:@""];
+    importItem.target = self; [menu addItem:importItem];
 
     NSMenuItem *updateItem = [[NSMenuItem alloc] initWithTitle:MCLocalized(@"检查更新...", @"Check for Updates...") action:@selector(checkForUpdates) keyEquivalent:@""];
     updateItem.target = self; [menu addItem:updateItem];
@@ -1006,6 +1354,107 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:YES];
 }
 
+- (void)selectAppearanceMode:(NSMenuItem *)sender {
+    self.preferences.appearanceMode = sender.tag;
+    [self.preferences saveAppearanceMode];
+    [self layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+}
+
+- (void)selectPanelOpacity:(NSMenuItem *)sender {
+    NSNumber *val = sender.representedObject;
+    if (![val isKindOfClass:[NSNumber class]]) return;
+    self.preferences.panelOpacity = (CGFloat)[val doubleValue];
+    [self.preferences savePanelOpacity];
+    [self applyPanelTheme];
+}
+
+- (void)openHotKeyRecorder {
+    [self closePanel];
+    if (self.hotKeyRef) {
+        UnregisterEventHotKey(self.hotKeyRef);
+        self.hotKeyRef = NULL;
+    }
+    __weak typeof(self) weakSelf = self;
+    [MCSettingsPanels showHotKeyRecorderWithPreferences:self.preferences
+                                              onChanged:^(uint32_t code, uint32_t mods) {
+        MCAppDelegate *s = weakSelf;
+        if (!s) return;
+        [s registerGlobalHotKey];
+        if (!s.hotKeyRegistered) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = MCLocalized(@"快捷键已被占用", @"Shortcut Unavailable");
+            alert.informativeText = [NSString stringWithFormat:MCLocalized(@"%@ 已被系统或其他应用占用，请更换其他组合键。", @"%@ is already in use by macOS or another app. Please choose a different shortcut."), MCHotKeyDisplayString(code, mods)];
+            [alert addButtonWithTitle:MCLocalized(@"好", @"OK")];
+            [alert runModal];
+        }
+    }
+                                               onClosed:^{
+        [weakSelf registerGlobalHotKey];
+    }];
+}
+
+- (void)openIgnoredIconsManager {
+    [self closePanel];
+    __weak typeof(self) weakSelf = self;
+    [MCSettingsPanels showIgnoredIconsManagerWithPreferences:self.preferences onChanged:^{
+        MCAppDelegate *s = weakSelf;
+        if (!s) return;
+        [s.scanner scanAsyncOnScreen:[s activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
+            MCAppDelegate *s2 = weakSelf;
+            if (!s2) return;
+            s2.items = items;
+            if (s2.panel && s2.panel.isVisible) [s2 layoutPanelAndRebuildGridWithWidth:344.0 resetScroll:NO];
+        }];
+    }];
+}
+
+- (void)exportLayoutBackup {
+    [self closePanel];
+    [NSApp activate];
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = @"menucenter-layout.json";
+    panel.allowedContentTypes = @[];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:[self.preferences exportLayoutDictionary]
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:&err];
+    if (!data || ![data writeToURL:panel.URL options:NSDataWritingAtomic error:&err]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = MCLocalized(@"导出失败", @"Export Failed");
+        alert.informativeText = err.localizedDescription ?: @"";
+        [alert runModal];
+    }
+}
+
+- (void)importLayoutBackup {
+    [self closePanel];
+    [NSApp activate];
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+    NSError *err = nil;
+    NSData *data = [NSData dataWithContentsOfURL:panel.URL options:0 error:&err];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&err] : nil;
+    if (![parsed isKindOfClass:[NSDictionary class]] || ![self.preferences importLayoutDictionary:parsed error:&err]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = MCLocalized(@"导入失败", @"Import Failed");
+        alert.informativeText = err.localizedDescription ?: MCLocalized(@"无法读取备份文件。", @"Could not read backup file.");
+        [alert runModal];
+        return;
+    }
+    [self registerGlobalHotKey];
+    [self applyPanelTheme];
+    __weak typeof(self) weakSelf = self;
+    [self.scanner scanAsyncOnScreen:[self activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
+        MCAppDelegate *s = weakSelf;
+        if (!s) return;
+        s.items = items;
+        [s openPanel];
+    }];
+}
+
 - (void)restoreIgnoredItems {
     [self.preferences.ignoredKeys removeAllObjects];
     [self.preferences saveIgnoredKeys];
@@ -1029,7 +1478,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
     [self.triggerEngine cancelPendingRehide];
     BOOL hasAX = AXIsProcessTrusted();
 
-    if (item.isOnScreen && item.frame.origin.x >= 0) {
+    if (item.isOnScreen) {
         CGRect clickRect = item.frame;
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
@@ -1056,7 +1505,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
                     target = m; break;
                 }
             }
-            if (target.isOnScreen && target.frame.origin.x >= 0) {
+            if (target.isOnScreen) {
                 CGRect clickRect = target.frame;
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
                     [strongSelf.triggerEngine performClickAtRect:clickRect rightClick:isRight restoreCursor:YES];
@@ -1080,6 +1529,7 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
 }
 
 - (void)moveItem:(MCMenuBarItem *)item toOutsideMenuBar:(BOOL)showOutside {
+    if (self.isMovingItem) return;
     [self closePanel];
     [self.triggerEngine cancelPendingRehide];
     if (!AXIsProcessTrusted()) {
@@ -1087,44 +1537,83 @@ static OSStatus MCHotKeyHandler(EventHandlerCallRef __unused nextHandler, EventR
         return;
     }
 
-    BOOL restoreHiding = self.isHidingEnabled;
-    if (restoreHiding) self.spacerItem.length = 18.0;
+    self.isMovingItem = YES;
+    if (self.isHidingEnabled) self.spacerItem.length = 18.0;
 
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf.scanner scanAsyncOnScreen:[weakSelf activeMenuBarScreen] forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
+        MCAppDelegate *s0 = weakSelf;
+        if (!s0) return;
+        NSScreen *active = [s0 activeMenuBarScreen];
+        [s0.scanner scanAsyncOnScreen:active forceFullProbe:NO completion:^(NSArray<MCMenuBarItem *> *items) {
             MCAppDelegate *strongSelf = weakSelf;
             if (!strongSelf) return;
             strongSelf.items = items;
-            CGRect fromRect = item.frame;
+            MCMenuBarItem *target = item;
             for (MCMenuBarItem *m in items) {
                 if ([m.stableKey isEqualToString:item.stableKey] || (item.windowID > 0 && m.windowID == item.windowID)) {
-                    fromRect = m.frame; break;
+                    target = m; break;
                 }
             }
+            NSScreen *scr = [strongSelf activeMenuBarScreen];
+            CGFloat screenMinX = scr ? scr.frame.origin.x : 0.0;
+            CGFloat screenMaxX = scr ? NSMaxX(scr.frame) : 1440.0;
+            NSRect auxLeft = scr ? scr.auxiliaryTopLeftArea : NSZeroRect;
+            NSRect auxRight = scr ? scr.auxiliaryTopRightArea : NSZeroRect;
+            CGRect fromRect = target.frame;
+            BOOL inNotch = (!NSIsEmptyRect(auxLeft) && !NSIsEmptyRect(auxRight) &&
+                            NSMaxX(auxLeft) < NSMinX(auxRight) &&
+                            CGRectGetMaxX(fromRect) > NSMaxX(auxLeft) + 1.0 &&
+                            CGRectGetMinX(fromRect) < NSMinX(auxRight) - 1.0);
+            BOOL fromReachable = (target.isOnScreen && fromRect.size.width > 0.0 && !inNotch &&
+                                  CGRectGetMinX(fromRect) >= screenMinX &&
+                                  CGRectGetMaxX(fromRect) <= screenMaxX);
+
             NSWindow *spacerWin = strongSelf.spacerItem.button.window;
             NSWindow *triggerWin = strongSelf.triggerItem.button.window;
-            if (spacerWin && triggerWin) {
-                NSRect spacerFrame = spacerWin.frame;
-                NSRect triggerFrame = triggerWin.frame;
-                CGFloat primaryH = [NSScreen screens].firstObject.frame.size.height;
-                CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
-                CGFloat targetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
-                CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
-                CGPoint toPt = CGPointMake(targetX, spacerMidY);
-
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-                    [strongSelf.triggerEngine performCommandDragFrom:fromPt to:toPt];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        if (restoreHiding) strongSelf.spacerItem.length = [strongSelf computedHideSpacerLength];
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            [strongSelf openPanel];
-                        });
-                    });
-                });
+            if (!fromReachable || !spacerWin || !triggerWin) {
+                [strongSelf updateSpacerLength];
+                strongSelf.isMovingItem = NO;
+                if (!fromReachable) {
+                    [NSApp activate];
+                    NSAlert *alert = [[NSAlert alloc] init];
+                    alert.messageText = MCLocalized(@"无法移动此图标", @"Cannot Move Icon");
+                    alert.informativeText = MCLocalized(@"该图标当前仍被刘海或屏幕边缘遮挡，请先临时隐藏部分图标后再重试。", @"This icon is still obscured by the notch or screen edge even when expanded.");
+                    [alert addButtonWithTitle:MCLocalized(@"好", @"OK")];
+                    [alert runModal];
+                }
                 return;
             }
-            if (restoreHiding) strongSelf.spacerItem.length = [strongSelf computedHideSpacerLength];
+
+            NSRect spacerFrame = spacerWin.frame;
+            NSRect triggerFrame = triggerWin.frame;
+            NSScreen *primaryScreen = [NSScreen screens].firstObject ?: scr;
+            CGFloat primaryH = primaryScreen ? primaryScreen.frame.size.height : 982.0;
+            CGFloat spacerMidY = primaryH - NSMidY(spacerFrame);
+            CGFloat rawTargetX = showOutside ? (NSMinX(triggerFrame) - 2.0) : (NSMinX(spacerFrame) - 28.0);
+            CGFloat targetX = MIN(MAX(rawTargetX, screenMinX + 8.0), screenMaxX - 8.0);
+            if (!showOutside && targetX >= NSMinX(spacerFrame) - 4.0) {
+                [strongSelf updateSpacerLength];
+                strongSelf.isMovingItem = NO;
+                return;
+            }
+            CGPoint fromPt = CGPointMake(CGRectGetMidX(fromRect), CGRectGetMidY(fromRect));
+            CGPoint toPt = CGPointMake(targetX, spacerMidY);
+
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                [strongSelf.triggerEngine performCommandDragFrom:fromPt to:toPt];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MCAppDelegate *s2 = weakSelf;
+                    if (!s2) return;
+                    [s2 updateSpacerLength];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        MCAppDelegate *s3 = weakSelf;
+                        if (!s3) return;
+                        s3.isMovingItem = NO;
+                        [s3 openPanel];
+                    });
+                });
+            });
         }];
     });
 }

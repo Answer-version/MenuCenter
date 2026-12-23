@@ -12,14 +12,23 @@ NS_ASSUME_NONNULL_BEGIN
                           hasRealIcon:(nullable BOOL *)outHasReal;
 
 - (NSArray<MCMenuBarItem *> *)itemsNeedingLiveCaptureFrom:(NSArray<MCMenuBarItem *> *)models
-                                  preferColorfulAppIcons:(BOOL)preferColorful;
+                                   preferColorfulAppIcons:(BOOL)preferColorful
+                                            iconOverrides:(nullable NSDictionary<NSString *, NSString *> *)iconOverrides;
 
 - (void)captureIconsForItems:(NSArray<MCMenuBarItem *> *)models
       preferColorfulAppIcons:(BOOL)preferColorful
+               iconOverrides:(nullable NSDictionary<NSString *, NSString *> *)iconOverrides
                   completion:(void (^ _Nullable)(void))completion;
 
 - (void)applyCachedLiveIconsToItems:(NSArray<MCMenuBarItem *> *)items
-             preferColorfulAppIcons:(BOOL)preferColorful;
+             preferColorfulAppIcons:(BOOL)preferColorful
+                      iconOverrides:(nullable NSDictionary<NSString *, NSString *> *)iconOverrides;
+
+- (BOOL)shouldKeepColorfulIconForItem:(MCMenuBarItem *)item
+               preferColorfulAppIcons:(BOOL)preferColorful
+                        iconOverrides:(nullable NSDictionary<NSString *, NSString *> *)iconOverrides;
+
+- (void)evictCacheForBundleID:(nullable NSString *)bundleID;
 @end
 
 NS_ASSUME_NONNULL_END

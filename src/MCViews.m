@@ -111,36 +111,67 @@
     [self updateAppearanceAnimated:NO];
 }
 
+- (void)setIsSelected:(BOOL)isSelected {
+    if (_isSelected == isSelected) return;
+    _isSelected = isSelected;
+    [self updateAppearanceAnimated:YES];
+}
+
+- (void)setIsDropTarget:(BOOL)isDropTarget {
+    if (_isDropTarget == isDropTarget) return;
+    _isDropTarget = isDropTarget;
+    [self updateAppearanceAnimated:YES];
+}
+
+- (void)setIsLightGlass:(BOOL)isLightGlass {
+    if (_isLightGlass == isLightGlass) return;
+    _isLightGlass = isLightGlass;
+    [self updateAppearanceAnimated:NO];
+}
+
 - (void)updateAppearanceAnimated:(BOOL)animated {
+    NSColor *neutral = self.isLightGlass ? [NSColor blackColor] : [NSColor whiteColor];
     CGColorRef bgColor;
     if (self.baseTintColor) {
         if (self.isPressed) {
             bgColor = [self.baseTintColor colorWithAlphaComponent:MIN(1.0, self.baseTintColor.alphaComponent + 0.14)].CGColor;
-        } else if (self.isHovering || self.isActive) {
+        } else if (self.isHovering || self.isActive || self.isSelected) {
             NSColor *hover = self.hoverTintColor ?: [self.baseTintColor colorWithAlphaComponent:MIN(1.0, self.baseTintColor.alphaComponent + 0.08)];
             bgColor = hover.CGColor;
         } else {
             bgColor = self.baseTintColor.CGColor;
         }
+    } else if (self.isLightGlass) {
+        CGFloat bgAlpha = self.isPressed ? 0.16 : ((self.isHovering || self.isActive || self.isSelected) ? 0.11 : 0.06);
+        bgColor = [neutral colorWithAlphaComponent:bgAlpha].CGColor;
     } else {
-        CGFloat bgAlpha = self.isPressed ? 0.30 : ((self.isHovering || self.isActive) ? 0.22 : 0.13);
-        bgColor = [[NSColor whiteColor] colorWithAlphaComponent:bgAlpha].CGColor;
+        CGFloat bgAlpha = self.isPressed ? 0.30 : ((self.isHovering || self.isActive || self.isSelected) ? 0.22 : 0.13);
+        bgColor = [neutral colorWithAlphaComponent:bgAlpha].CGColor;
     }
 
     CGColorRef borderColor;
-    if (self.borderTintColor) {
+    CGFloat borderWidth = 0.85;
+    if (self.isDropTarget) {
+        borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.92].CGColor;
+        borderWidth = 2.0;
+    } else if (self.isSelected) {
+        borderColor = [[NSColor controlAccentColor] colorWithAlphaComponent:0.85].CGColor;
+        borderWidth = 1.6;
+    } else if (self.borderTintColor) {
         CGFloat alpha = (self.isHovering || self.isActive) ? MIN(1.0, self.borderTintColor.alphaComponent + 0.18) : self.borderTintColor.alphaComponent;
         borderColor = [self.borderTintColor colorWithAlphaComponent:alpha].CGColor;
     } else {
-        CGFloat borderAlpha = (self.isHovering || self.isActive) ? 0.45 : 0.24;
-        borderColor = [[NSColor whiteColor] colorWithAlphaComponent:borderAlpha].CGColor;
+        CGFloat borderAlpha = self.isLightGlass
+            ? ((self.isHovering || self.isActive) ? 0.26 : 0.14)
+            : ((self.isHovering || self.isActive) ? 0.45 : 0.24);
+        borderColor = [neutral colorWithAlphaComponent:borderAlpha].CGColor;
     }
 
     CGFloat scale = self.isPressed ? 0.96 : (self.isHovering ? 1.025 : 1.0);
     void (^apply)(void) = ^{
         self.layer.backgroundColor = bgColor;
         self.layer.borderColor = borderColor;
-        self.layer.borderWidth = 0.85;
+        self.layer.borderWidth = borderWidth;
 
         CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
         CATransform3D t = CATransform3DIdentity;
@@ -217,6 +248,7 @@
 - (void)cancelOperation:(id __unused)sender { if (self.onEscape) self.onEscape(); }
 - (void)keyDown:(NSEvent *)event {
     if (event.keyCode == 53 && self.onEscape) { self.onEscape(); return; }
+    if (self.onKeyDownEvent && self.onKeyDownEvent(event)) return;
     [super keyDown:event];
 }
 @end

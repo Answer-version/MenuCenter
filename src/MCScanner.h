@@ -6,6 +6,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface MCScanner : NSObject
+@property (nonatomic, copy, nullable) NSScreen * _Nullable (^activeScreenProvider)(void);
 - (instancetype)initWithPreferences:(MCPreferences *)preferences iconService:(MCIconService *)iconService;
 - (void)registerKnownPID:(pid_t)pid;
 - (void)removeKnownPID:(pid_t)pid;
