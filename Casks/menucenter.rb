@@ -1,6 +1,6 @@
 cask "menucenter" do
   version "2.8.0"
-  sha256 "5bdc19a1434666b0e37563b9065ee80098f7255f1afe757aca9079f5c5cc5b2c"
+  sha256 "5eae2924c5b8fc8ef2305e29ffa81ae5c3aedb12708ec103602333e390c46a79"
 
   url "https://github.com/Answer-version/MenuCenter/releases/download/v#{version}/MenuCenter-macOS-universal.zip"
   name "MenuCenter"
